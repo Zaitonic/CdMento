@@ -1,8 +1,8 @@
 import React, { useState, useEffect } from "react";
-import { useNavigate } from "react-router-dom";
 import { api, json } from "../../lib/api";
-import { ArrowLeft, CheckCircle2, Download, RefreshCw, Search, Shield, AlertTriangle, X, XCircle } from "lucide-react";
+import { CheckCircle2, Download, RefreshCw, Search, Shield, AlertTriangle, X, XCircle } from "lucide-react";
 import { toast } from "sonner";
+import AdminLayout from "./AdminLayout";
 
 interface User {
   uid: string;
@@ -93,7 +93,6 @@ const SOURCE_LABELS: Record<string, string> = {
 };
 
 export const UsersPage = () => {
-  const navigate = useNavigate();
   const [search, setSearch] = useState("");
   const [users, setUsers] = useState<User[]>([]);
   const [total, setTotal] = useState<number | null>(null);
@@ -237,25 +236,17 @@ export const UsersPage = () => {
   };
 
   return (
-    <div className="admin-users-page">
-      {/* Header */}
-      <div className="admin-header">
-        <div className="admin-header-left">
-          <button
-            className="admin-back-btn"
-            onClick={() => navigate("/admin")}
-            aria-label="Back to dashboard"
-          >
-            <ArrowLeft size={20} />
-          </button>
+    <AdminLayout section="users" title="Users / Accounts" onRefresh={fetchUsers} refreshing={loading}>
+      <div className="admin-users-page">
+      <div className="admin-content">
+        <div className="admin-users-heading">
           <div>
             <h1 className="admin-title">Users / Accounts</h1>
             <p className="admin-subtitle">
               Manage all registered accounts, roles, and access status.
               {total !== null && (
                 <span className="admin-source-counts">
-                  {" "}
-                  · {total} accounts
+                  {" "}· {total} accounts
                   {Object.keys(sourceCounts).length > 0 &&
                     ` (${Object.entries(sourceCounts)
                       .map(([key, count]) => `${SOURCE_LABELS[key] || key}: ${count}`)
@@ -264,18 +255,10 @@ export const UsersPage = () => {
               )}
             </p>
           </div>
-        </div>
-        <div className="admin-header-right">
           <button className="admin-btn" onClick={exportCSV}>
             <Download size={16} /> Export CSV
           </button>
-          <button className="admin-btn" onClick={fetchUsers} disabled={loading}>
-            <RefreshCw size={16} className={loading ? "spin" : ""} /> Refresh
-          </button>
         </div>
-      </div>
-
-      <div className="admin-content">
       {error && (
         <div className="admin-alert admin-alert-error" role="alert">
           <AlertTriangle size={18} />
@@ -439,6 +422,7 @@ export const UsersPage = () => {
                     <div className="admin-actions">
                       <button
                         className="admin-action-btn"
+                        aria-label={user.role === "admin" ? `Demote ${user.email} to student` : `Promote ${user.email} to admin`}
                         onClick={(e) => {
                           e.stopPropagation();
                           handleRoleChange(user.uid, user.role === "admin" ? "student" : "admin");
@@ -449,6 +433,7 @@ export const UsersPage = () => {
                       </button>
                       <button
                         className="admin-action-btn"
+                        aria-label={user.disabled ? `Enable ${user.email}` : `Disable ${user.email}`}
                         onClick={(e) => {
                           e.stopPropagation();
                           handleDisable(user.uid, !user.disabled);
@@ -476,6 +461,7 @@ export const UsersPage = () => {
               <button
                 className="admin-drawer-close"
                 onClick={() => setDrawerOpen(false)}
+                aria-label="Close user details"
               >
                 <X size={20} />
               </button>
@@ -643,5 +629,6 @@ export const UsersPage = () => {
       )}
       </div>
     </div>
+    </AdminLayout>
   );
 };

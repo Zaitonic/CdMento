@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import {
-  Shield,
   Users,
   Activity,
   MessageSquare,
@@ -17,17 +16,14 @@ import {
   ArrowLeft,
   ChevronLeft,
   ChevronRight,
-  PanelLeftClose,
-  PanelLeftOpen,
-  LogOut,
-  SlidersHorizontal,
   FileText,
+  Shield,
   X,
-  ExternalLink,
 } from "lucide-react";
 import { toast } from "sonner";
 import { api, json } from "../../lib/api";
 import { useSession } from "../../lib/Session";
+import AdminLayout from "./AdminLayout";
 import { UsersPage } from "./UsersPage";
 import "./admin.css";
 
@@ -112,11 +108,13 @@ interface SystemStats {
 export default function AdminPanel() {
   const navigate = useNavigate();
   const location = useLocation();
-  const { user, account, logout } = useSession();
+  const { account } = useSession();
 
-  const [activeTab, setActiveTab] = useState<TabKind>("dashboard");
-  const [collapsed, setCollapsed] = useState(false);
-  const [userDropdown, setUserDropdown] = useState(false);
+  const requestedTab = new URLSearchParams(location.search).get("tab");
+  const validTabs: TabKind[] = ["dashboard", "access", "activity", "feedback", "errors", "system"];
+  const [activeTab, setActiveTab] = useState<TabKind>(
+    validTabs.includes(requestedTab as TabKind) ? requestedTab as TabKind : "dashboard",
+  );
   const [loading, setLoading] = useState(true);
 
   // KPIs
@@ -283,6 +281,11 @@ export default function AdminPanel() {
     loadFeedback();
   }, [feedbackStatus]);
 
+  useEffect(() => {
+    const tab = new URLSearchParams(location.search).get("tab");
+    if (tab && validTabs.includes(tab as TabKind)) setActiveTab(tab as TabKind);
+  }, [location.search]);
+
   // CSV Exporter
   const exportToCSV = (data: any[], filename: string) => {
     if (!data.length) {
@@ -368,163 +371,14 @@ export default function AdminPanel() {
   };
 
   return (
-    <div className="admin-container">
-      {/* 1. Collapsible Sidebar */}
-      <aside className={`admin-sidebar ${collapsed ? "collapsed" : ""}`}>
-        <div className="admin-sidebar-header">
-          {!collapsed && (
-            <div className="admin-brand">
-              <Shield size={20} className="text-purple-400" />
-              <span>CdMento</span>
-              <span className="badge">Admin</span>
-            </div>
-          )}
-          <button
-            className="p-1 rounded text-gray-400 hover:text-white"
-            onClick={() => setCollapsed(!collapsed)}
-            title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-          >
-            {collapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
-          </button>
-        </div>
-
-        <nav className="admin-nav">
-          <button
-            className={`admin-nav-item ${activeTab === "dashboard" ? "active" : ""}`}
-            onClick={() => setActiveTab("dashboard")}
-          >
-            <Shield size={18} />
-            <span>Dashboard</span>
-          </button>
-          <button
-            className="admin-nav-item"
-            onClick={() => navigate("/admin/users")}
-          >
-            <Users size={18} />
-            <span>Users / Accounts</span>
-          </button>
-          <button
-            className={`admin-nav-item ${activeTab === "access" ? "active" : ""}`}
-            onClick={() => setActiveTab("access")}
-          >
-            <Users size={18} />
-            <span>Access Logs</span>
-          </button>
-          <button
-            className={`admin-nav-item ${activeTab === "activity" ? "active" : ""}`}
-            onClick={() => setActiveTab("activity")}
-          >
-            <Activity size={18} />
-            <span>Activity Feed</span>
-          </button>
-          <button
-            className={`admin-nav-item ${activeTab === "feedback" ? "active" : ""}`}
-            onClick={() => setActiveTab("feedback")}
-          >
-            <MessageSquare size={18} />
-            <span>Feedback & Support</span>
-          </button>
-          <button
-            className={`admin-nav-item ${activeTab === "errors" ? "active" : ""}`}
-            onClick={() => setActiveTab("errors")}
-          >
-            <AlertTriangle size={18} />
-            <span>Issues & Errors</span>
-          </button>
-          <button
-            className={`admin-nav-item ${activeTab === "system" ? "active" : ""}`}
-            onClick={() => setActiveTab("system")}
-          >
-            <Server size={18} />
-            <span>System Stats</span>
-          </button>
-        </nav>
-
-        <div className="admin-sidebar-footer">
-          <button
-            className="admin-nav-item"
-            onClick={() => navigate("/workspace")}
-            title="Return to Student Workspace"
-          >
-            <ArrowLeft size={16} />
-            {!collapsed && <span>Workspace</span>}
-          </button>
-          <button
-            className="admin-nav-item text-red-400 hover:text-red-300"
-            onClick={logout}
-            title="Sign out"
-          >
-            <LogOut size={16} />
-            {!collapsed && <span>Logout</span>}
-          </button>
-        </div>
-      </aside>
-
-      {/* 2. Main Workspace */}
-      <div className="admin-main">
-        {/* Header */}
-        <header className="admin-header">
-          <div className="admin-header-left">
-            <span className="admin-breadcrumb">
-              Admin <ChevronRight size={14} />
-              <b>{tabTitles[activeTab]}</b>
-            </span>
-          </div>
-
-          <div className="admin-header-right">
-            <button
-              className="admin-btn"
-              onClick={refreshAll}
-              title="Refresh all metrics"
-            >
-              <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
-              <span>Refresh</span>
-            </button>
-
-            {/* User Dropdown */}
-            <div className="admin-user-menu">
-              <button
-                className="admin-user-btn"
-                onClick={() => setUserDropdown(!userDropdown)}
-              >
-                <div className="w-6 h-6 rounded-full bg-purple-600 text-white flex items-center justify-center font-bold text-xs">
-                  A
-                </div>
-                <span className="font-medium text-xs">
-                  {account?.display_name || "Admin"}
-                </span>
-                <ChevronRight size={12} className="rotate-90 text-gray-400" />
-              </button>
-
-              {userDropdown && (
-                <div className="admin-user-dropdown">
-                  <div className="px-3 py-2 border-b border-gray-100 dark:border-gray-800 text-xs">
-                    <p className="font-bold">{account?.display_name}</p>
-                    <p className="text-gray-500 truncate">{account?.email}</p>
-                    <span className="inline-block mt-1 px-1.5 py-0.5 rounded text-[10px] bg-purple-100 text-purple-700 font-semibold">
-                      Role: Admin
-                    </span>
-                  </div>
-                  <button onClick={() => navigate("/workspace")}>
-                    <ExternalLink size={14} /> Back to App
-                  </button>
-                  <button onClick={() => navigate("/profile")}>
-                    <SlidersHorizontal size={14} /> Profile Settings
-                  </button>
-                  <button
-                    onClick={logout}
-                    className="text-red-500 hover:bg-red-50 dark:hover:bg-red-950"
-                  >
-                    <LogOut size={14} /> Sign out
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-        </header>
-
-        {/* Content Body */}
-        <div className="admin-content">
+    <AdminLayout
+      section={activeTab}
+      title={tabTitles[activeTab]}
+      onRefresh={refreshAll}
+      refreshing={loading}
+      onSelectTab={setActiveTab}
+    >
+      <div className="admin-content">
           {/* Always Visible: KPI Cards Grid */}
           <section className="admin-kpi-grid">
             <div
@@ -1244,7 +1098,6 @@ export default function AdminPanel() {
             </div>
           )}
         </div>
-      </div>
 
       {/* Ticket Edit Modal */}
       {editingTicket && (
@@ -1316,7 +1169,7 @@ export default function AdminPanel() {
           </div>
         </div>
       )}
-    </div>
+    </AdminLayout>
   );
 }
 
