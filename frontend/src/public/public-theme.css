@@ -859,6 +859,11 @@ html.public-theme-transition::view-transition-group(root) {
   background: #20272a;
   border-color: #424c50;
 }
+:root[data-public-theme="dark"] .public-site .guest-chat-answer {
+  color: #f2f0e9;
+  background: #171e21;
+  border-color: #424c50;
+}
 :root[data-public-theme="dark"] .public-site .guest-reviewer p,
 :root[data-public-theme="dark"] .public-site .guest-reviewer li,
 :root[data-public-theme="dark"] .public-site .guest-chat-answer p,
@@ -874,6 +879,16 @@ html.public-theme-transition::view-transition-group(root) {
   color: #f2f0e9;
   background: #171e21;
   border-color: #4b565a;
+}
+:root[data-public-theme="dark"] .public-site .concept-map .concept-root {
+  color: #fff;
+  background: #7656b4;
+  border-color: #a88bce;
+}
+:root[data-public-theme="dark"] .public-site .concept-root::after,
+:root[data-public-theme="dark"] .public-site .concept-tree-children::before,
+:root[data-public-theme="dark"] .public-site .concept-tree-children > button::before {
+  border-color: #667477;
 }
 :root[data-public-theme="dark"] .public-site .chat-starters button,
 :root[data-public-theme="dark"] .public-site .year-pills > button,

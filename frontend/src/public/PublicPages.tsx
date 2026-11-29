@@ -115,7 +115,10 @@ const paperSamples = {
 };
 
 function StudyPreview({ topic, setTopic, feature, setFeature }: { topic: keyof typeof lessons; setTopic: (topic: keyof typeof lessons) => void; feature: DemoFeature; setFeature: (feature: DemoFeature) => void }) {
-  const [note, editNote] = useState("JavaScript basics: variables store values, conditions make decisions, loops repeat tasks, and functions organize reusable code.");
+  const [notesByTopic, setNotesByTopic] = useState<Record<keyof typeof lessons, string>>({
+    "Programming 101": "JavaScript basics: variables store values, conditions make decisions, loops repeat tasks, and functions organize reusable code.",
+    "Cell Biology": "Cell biology notes: the nucleus stores DNA, mitochondria produce ATP, ribosomes build proteins, and the cell membrane controls what enters and leaves.",
+  });
   const [reviewerReady, setReviewerReady] = useState(false);
   const [showAnswers, setShowAnswers] = useState(false);
   const [question, setQuestion] = useState("");
@@ -133,6 +136,12 @@ function StudyPreview({ topic, setTopic, feature, setFeature }: { topic: keyof t
   const [shortBreak, setShortBreak] = useState(false);
   const lesson = lessons[topic];
   const papers = paperSamples[topic];
+  const note = notesByTopic[topic];
+  useEffect(() => {
+    setChatAnswer("");
+    setQuestion("");
+    setSelectedNode("");
+  }, [topic]);
   useEffect(() => {
     if (!running) return;
     const timer = window.setInterval(() => setSeconds((value) => Math.max(0, value - 1)), 1000);
@@ -155,10 +164,14 @@ function StudyPreview({ topic, setTopic, feature, setFeature }: { topic: keyof t
       : "The cell structures work together: the nucleus stores DNA, ribosomes use RNA instructions to build proteins, and mitochondria help provide ATP. The cell membrane regulates exchange with its surroundings.");
   };
   const saveReviewer = () => {
-    editNote((current) => `${current.trim()}\n\n${lesson.summary}\n\n${lesson.concepts.map(([name, detail]) => `${name}: ${detail}`).join("\n")}`);
+    setNotesByTopic((current) => ({
+      ...current,
+      [topic]: `${current[topic].trim()}\n\n${lesson.summary}\n\n${lesson.concepts.map(([name, detail]) => `${name}: ${detail}`).join("\n")}`,
+    }));
     setFeature("notes");
     toast.success("Reviewer saved to sample Notes");
   };
+  const updateNote = (value: string) => setNotesByTopic((current) => ({ ...current, [topic]: value }));
   const selectFeature = (selected: DemoFeature) => setFeature(selected);
   return (
     <div className="study-preview" id="preview">
@@ -191,7 +204,7 @@ function StudyPreview({ topic, setTopic, feature, setFeature }: { topic: keyof t
             {demoFeatures.map(({ id, label }) => <button key={id} type="button" className={feature === id ? "active" : ""} aria-pressed={feature === id} onClick={() => selectFeature(id)}>{label}</button>)}
           </div>
           <div className="demo-panel" aria-live="polite">
-            {feature === "reviewer" && <section className="guest-reviewer"><div className="demo-meta"><span><FileText size={14} /> {lesson.source}</span><span>Sample source</span></div><h4>Reviewer Studio</h4>{!reviewerReady ? <><p>Turn this short reading into a clear study reviewer.</p><button className="pub-button" onClick={() => setReviewerReady(true)}><Sparkles size={15} /> Create reviewer</button></> : <><h5>Summary</h5><p>{lesson.summary}</p><h5>Key concepts</h5><ul>{lesson.concepts.map(([term, definition]) => <li key={term}><strong>{term}</strong> — {definition}.</li>)}</ul><button type="button" className="demo-inline-toggle" aria-expanded={showAnswers} onClick={() => setShowAnswers((value) => !value)}>Practice questions {showAnswers ? "−" : "+"}</button>{showAnswers && <ul>{lesson.questions.map(([q, a]) => <li key={q}><strong>Q:</strong> {q}<br /><strong>A:</strong> {a}</li>)}</ul>}<button className="pub-button" onClick={saveReviewer}>Save to Notes</button></>}</section>}
+            {feature === "reviewer" && <section className="guest-reviewer"><div className="demo-meta"><span><FileText size={14} /> {lesson.source}</span><span>Sample source</span></div><h4>Reviewer Studio</h4>{!reviewerReady ? <><p>Turn this short reading into a clear study reviewer.</p><button type="button" className="pub-button reviewer-action-button" onClick={() => setReviewerReady(true)}><Sparkles size={15} /> Create reviewer</button></> : <><h5>Summary</h5><p>{lesson.summary}</p><h5>Key concepts</h5><ul>{lesson.concepts.map(([term, definition]) => <li key={term}><strong>{term}</strong> — {definition}.</li>)}</ul><div className="reviewer-actions"><button type="button" className="demo-inline-toggle" aria-expanded={showAnswers} onClick={() => setShowAnswers((value) => !value)}>Practice questions {showAnswers ? "−" : "+"}</button><button type="button" className="pub-button reviewer-action-button" onClick={saveReviewer}>Save to Notes</button></div>{showAnswers && <ul>{lesson.questions.map(([q, a]) => <li key={q}><strong>Q:</strong> {q}<br /><strong>A:</strong> {a}</li>)}</ul>}</>}</section>}
             {feature === "chat" && <section className="guest-chat"><div className="demo-meta"><span><MessageCircle size={14} /> AI Assistant</span><span>Grounded sample answers</span></div><h4>Ask about {topic}</h4><div className="chat-starters">{["Explain the big idea", "What should I remember?", "Give me an example"].map((prompt) => <button type="button" key={prompt} onClick={() => { setQuestion(prompt); setChatAnswer(topic === "Programming 101" ? "Think of a program as a set of small instructions: variables keep information, conditions make choices, loops repeat steps, and functions group useful behavior." : "A cell is a coordinated system: DNA in the nucleus stores instructions, ribosomes build proteins, and mitochondria help supply ATP."); }}>{prompt}</button>)}</div>{chatAnswer && <div className="guest-chat-answer"><p>{chatAnswer}</p><button type="button" className="citation-chip" onClick={() => setFeature("reviewer")}>{lesson.source} · Open source</button></div>}<form onSubmit={sendQuestion}><label className="sr-only" htmlFor="guest-chat-question">Ask a sample question</label><input id="guest-chat-question" value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="Ask about this sample…" /><button className="pub-button" type="submit">Ask</button></form></section>}
             {feature === "search" && <section className="guest-search">
               <div className="demo-meta"><span><Search size={14} /> Academic Search</span><span>Sample results · no live search</span></div>
@@ -204,10 +217,10 @@ function StudyPreview({ topic, setTopic, feature, setFeature }: { topic: keyof t
                 {papers.filter((paper) => (yearFilter === "Any time" || (yearFilter === "Custom range" ? !!customRange && paper.year >= customRange[0] && paper.year <= customRange[1] : paper.year >= Number(yearFilter.replace("Since ", "")))) && `${paper.title} ${paper.authors} ${paper.venue}`.toLowerCase().includes(paperQuery.trim().toLowerCase())).length === 0 && <p className="guest-no-results">No sample papers match these filters.</p>}
               </>}
             </section>}
-            {feature === "mindmap" && <section className="guest-mindmap"><div className="demo-meta"><span><Network size={14} /> Concept map</span><span>Tap a concept to explore</span></div><div className="concept-map"><button className="concept-root" onClick={() => setSelectedNode(topic)}>{topic}</button><div>{lesson.concepts.map(([term]) => <button key={term} className={selectedNode === term ? "active" : ""} aria-pressed={selectedNode === term} onClick={() => setSelectedNode(term)}>{term}</button>)}</div></div>{selectedNode && <p className="concept-explanation"><strong>{selectedNode}:</strong> {lesson.concepts.find(([term]) => term === selectedNode)?.[1] ?? lesson.summary}</p>}</section>}
+            {feature === "mindmap" && <section className="guest-mindmap"><div className="demo-meta"><span><Network size={14} /> Concept map</span><span>Tap a concept to explore</span></div><div className="concept-map"><button type="button" className="concept-root" onClick={() => setSelectedNode(topic)}>{topic}</button><div className="concept-tree-children">{lesson.concepts.map(([term]) => <button type="button" key={term} className={selectedNode === term ? "active" : ""} aria-pressed={selectedNode === term} onClick={() => setSelectedNode(term)}>{term}</button>)}</div></div>{selectedNode && <p className="concept-explanation"><strong>{selectedNode}:</strong> {lesson.concepts.find(([term]) => term === selectedNode)?.[1] ?? lesson.summary}</p>}</section>}
             <div hidden={feature !== "flashcards"}><FlashcardDemo key={topic} topic={topic} /></div>
             <div hidden={feature !== "quiz"}><QuizDemo key={topic} topic={topic} /></div>
-            {feature === "notes" && <div className="demo-notes"><label htmlFor="preview-note">My {topic} notes</label><textarea id="preview-note" name="preview-note" value={note} onChange={(event) => editNote(event.target.value)} maxLength={4000} /><small>Sample notes stay in this page and are not sent to an account.</small></div>}
+            {feature === "notes" && <div className="demo-notes"><label htmlFor="preview-note">My {topic} notes</label><textarea id="preview-note" name="preview-note" value={note} onChange={(event) => updateNote(event.target.value)} maxLength={4000} /><small>Sample notes stay in this page and are not sent to an account.</small></div>}
             {feature === "focus" && <section className="guest-focus"><div className="demo-meta"><span><Timer size={14} /> Focus Timer</span><span>Runs locally in this preview</span></div><div className="guest-timer" role="timer" aria-live="off">{String(Math.floor(seconds / 60)).padStart(2, "0")}:{String(seconds % 60).padStart(2, "0")}</div><div className="focus-actions"><button type="button" className="pub-button" onClick={() => setRunning((value) => !value)}>{running ? <Pause size={14} /> : <Play size={14} />}{running ? "Pause" : "Start"}</button><button type="button" onClick={() => { setRunning(false); setSeconds(shortBreak ? 5 * 60 : 25 * 60); }}>Reset</button><button type="button" aria-pressed={shortBreak} onClick={() => { setShortBreak((value) => !value); setRunning(false); setSeconds(shortBreak ? 25 * 60 : 5 * 60); }}>{shortBreak ? "Short break · 5 min" : "Focus · 25 min"}</button></div></section>}
           </div>
         </div>

@@ -130,6 +130,26 @@ describe("public site and authentication", () => {
     await user.click(screen.getByRole("button", { name: "Save to Notes" }));
     expect((screen.getByLabelText("My Programming 101 notes") as HTMLTextAreaElement).value).toContain("Programs combine data and instructions");
   });
+  it("keeps sample notes separate by topic and saves the active reviewer to those notes", async () => {
+    const user = userEvent.setup();
+    page(<Landing />);
+    await user.click(screen.getAllByRole("button", { name: "Notes" }).at(-1)!);
+    await user.clear(screen.getByLabelText("My Programming 101 notes"));
+    await user.type(screen.getByLabelText("My Programming 101 notes"), "My JavaScript study notes");
+
+    await user.selectOptions(screen.getByLabelText("Sample topic"), "Cell Biology");
+    const biologyNotes = screen.getByLabelText("My Cell Biology notes") as HTMLTextAreaElement;
+    expect(biologyNotes.value.toLowerCase()).toContain("nucleus");
+    expect(biologyNotes.value.toLowerCase()).toContain("mitochondria");
+    expect(biologyNotes.value).not.toContain("JavaScript");
+
+    await user.click(screen.getAllByRole("button", { name: "Sources & Reviewer" }).at(-1)!);
+    await user.click(screen.getByRole("button", { name: /Create reviewer/ }));
+    await user.click(screen.getByRole("button", { name: "Save to Notes" }));
+    expect((screen.getByLabelText("My Cell Biology notes") as HTMLTextAreaElement).value).toContain("Cell membrane");
+    await user.selectOptions(screen.getByLabelText("Sample topic"), "Programming 101");
+    expect((screen.getByLabelText("My Programming 101 notes") as HTMLTextAreaElement).value).toContain("My JavaScript study notes");
+  });
   it("provides source-grounded guest chat and sample paper search with citation styles", async () => {
     const user = userEvent.setup();
     page(<Landing />);
@@ -154,6 +174,30 @@ describe("public site and authentication", () => {
     expect(screen.getByText(/release energy and produce ATP/)).toBeTruthy();
     await user.click(screen.getAllByRole("button", { name: "Flashcards" }).at(-1)!);
     expect(screen.getByText("What does the nucleus do?")).toBeTruthy();
+  });
+  it("does not leave programming answers or map selections when switching sample topics", async () => {
+    const user = userEvent.setup();
+    page(<Landing />);
+    await user.click(screen.getAllByRole("button", { name: "AI Chat" }).at(-1)!);
+    await user.click(screen.getByRole("button", { name: "Explain the big idea" }));
+    await user.selectOptions(screen.getByLabelText("Sample topic"), "Cell Biology");
+    expect(screen.queryByText(/Think of a program as a set of small instructions/)).toBeNull();
+    await user.click(screen.getAllByRole("button", { name: "Mind Maps" }).at(-1)!);
+    await user.selectOptions(screen.getByLabelText("Sample topic"), "Programming 101");
+    await user.click(screen.getByRole("button", { name: "Variables" }));
+    await user.selectOptions(screen.getByLabelText("Sample topic"), "Cell Biology");
+    expect(screen.queryByText(/^Variables:/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Nucleus" })).toBeTruthy();
+  });
+  it("keeps every guest demo feature on Cell Biology content", () => {
+    page(<Landing />);
+    fireEvent.change(screen.getByLabelText("Sample topic"), { target: { value: "Cell Biology" } });
+    for (const feature of ["Sources & Reviewer", "AI Chat", "Academic Search", "Mind Maps", "Flashcards", "Quick Quiz", "Notes", "Focus Timer"]) {
+      fireEvent.click(screen.getAllByRole("button", { name: feature }).at(-1)!);
+      const renderedText = document.body.textContent ?? "";
+      expect(renderedText).not.toMatch(/JavaScript basics|variables give values names|What does a variable do\?/i);
+      expect(renderedText).toContain("Cell Biology");
+    }
   });
   it("validates signup passwords before making an account request", async () => {
     const user = userEvent.setup();
@@ -216,6 +260,12 @@ describe("public site and authentication", () => {
     ).toBeTruthy();
     expect(screen.getByText(/Chrome, Edge, or Brave/)).toBeTruthy();
     expect(screen.getByText(/Safari/)).toBeTruthy();
+  });
+  it("opens the install page from the public footer action", async () => {
+    const user = userEvent.setup();
+    page(<Root />);
+    await user.click(screen.getByRole("button", { name: "Get the App" }));
+    expect(await screen.findByRole("heading", { level: 1, name: /Your study space/ })).toBeTruthy();
   });
   it("uses the browser install prompt when the PWA event is available", async () => {
     const user = userEvent.setup();
