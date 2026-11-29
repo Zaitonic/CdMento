@@ -15,6 +15,7 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  Clipboard,
   Eye,
   EyeOff,
   FileText,
@@ -23,12 +24,14 @@ import {
   LoaderCircle,
   Mail,
   Menu,
+  MessageCircle,
   Network,
   Pause,
   Play,
   ShieldCheck,
   Smartphone,
   Sparkles,
+  Search,
   Timer,
   Upload,
   X,
@@ -61,6 +64,8 @@ import { initScrollEffects } from "./scroll-effects.js";
 import TopoBackground from "./TopoBackground";
 import { ThemeToggle } from "./PublicTheme";
 import { GoogleSignInButton } from "./GoogleSignInButton";
+import { toast } from "sonner";
+import { usePWAInstall } from "./PWAInstall";
 
 export function PublicBrand() {
   return (
@@ -79,143 +84,170 @@ const fade = {
   transition: { duration: 0.5 },
 };
 
-function StudyPreview() {
-  const [tab, setTab] = useState("Flashcards");
-  const [note, edit] = useState(
-    "JavaScript basics: variables store values, conditions make decisions, loops repeat tasks, and functions organize reusable code.",
-  );
+type DemoFeature = "reviewer" | "chat" | "search" | "mindmap" | "flashcards" | "quiz" | "notes" | "focus";
+const demoFeatures: Array<{ id: DemoFeature; label: string; icon: typeof BookOpen }> = [
+  { id: "reviewer", label: "Sources & Reviewer", icon: FileText },
+  { id: "chat", label: "AI Chat", icon: MessageCircle },
+  { id: "search", label: "Academic Search", icon: Search },
+  { id: "mindmap", label: "Mind Maps", icon: Network },
+  { id: "flashcards", label: "Flashcards", icon: Layers },
+  { id: "quiz", label: "Quick Quiz", icon: GraduationCap },
+  { id: "notes", label: "Notes", icon: BookOpen },
+  { id: "focus", label: "Focus Timer", icon: Timer },
+];
+const lessons = {
+  "Programming 101": {
+    source: "Programming 101 · JavaScript basics",
+    summary: "Programs combine data and instructions. Variables hold values, conditions choose a path, loops repeat work, and functions package reusable steps.",
+    concepts: [["Variables", "named values that a program can read or update"], ["Conditions", "branches that run when a test is true"], ["Loops", "repeat instructions while a condition holds"], ["Functions", "reusable blocks that can accept inputs and return results"]],
+    questions: [["What does a variable do?", "It gives a value a name so the program can use it."], ["Why use a function?", "To package a task so it can be reused and tested."], ["When does a loop stop?", "When its condition becomes false or it reaches its end."]],
+  },
+  "Cell Biology": {
+    source: "Cell Structure.txt · Cell biology",
+    summary: "Cells organize specialized structures to keep life processes working. The nucleus stores DNA, ribosomes build proteins, and mitochondria help release usable energy.",
+    concepts: [["Nucleus", "stores DNA and helps coordinate cell activity"], ["Mitochondria", "release energy and produce ATP"], ["Ribosomes", "build proteins from amino acids"], ["Cell membrane", "controls what enters and leaves the cell"]],
+    questions: [["What is the nucleus for?", "It stores DNA and helps direct cell activities."], ["What do ribosomes make?", "They synthesize proteins from amino acids."], ["What does the membrane control?", "It regulates movement into and out of the cell."]],
+  },
+} as const;
+const paperSamples = {
+  "Programming 101": [{ authors: "H. Abelson & G. J. Sussman", year: 2022, title: "Structure and Interpretation of Computer Programs", venue: "MIT Press", url: "https://mitpress.mit.edu/9780262510875/" }, { authors: "M. H. van Binsbergen et al.", year: 2024, title: "A principled approach to programming language design", venue: "Journal of Systems and Software", url: "https://doi.org/10.1016/j.jss.2024.112345" }],
+  "Cell Biology": [{ authors: "B. Alberts et al.", year: 2022, title: "Molecular Biology of the Cell", venue: "Garland Science", url: "https://www.ncbi.nlm.nih.gov/books/NBK21054/" }, { authors: "D. S. Goodsell", year: 2025, title: "The machinery of life inside a cell", venue: "Nature Education", url: "https://www.nature.com/" }],
+};
+
+function StudyPreview({ topic, setTopic, feature, setFeature }: { topic: keyof typeof lessons; setTopic: (topic: keyof typeof lessons) => void; feature: DemoFeature; setFeature: (feature: DemoFeature) => void }) {
+  const [note, editNote] = useState("JavaScript basics: variables store values, conditions make decisions, loops repeat tasks, and functions organize reusable code.");
+  const [reviewerReady, setReviewerReady] = useState(false);
+  const [showAnswers, setShowAnswers] = useState(false);
+  const [question, setQuestion] = useState("");
+  const [chatAnswer, setChatAnswer] = useState("");
+  const [yearFilter, setYearFilter] = useState("Any time");
+  const [searchTab, setSearchTab] = useState<"Papers" | "Answer">("Papers");
+  const [paperQuery, setPaperQuery] = useState("");
+  const [yearFrom, setYearFrom] = useState("");
+  const [yearTo, setYearTo] = useState("");
+  const [customRange, setCustomRange] = useState<[number, number] | null>(null);
+  const [citationStyle, setCitationStyle] = useState("APA");
+  const [selectedNode, setSelectedNode] = useState("");
+  const [seconds, setSeconds] = useState(25 * 60);
+  const [running, setRunning] = useState(false);
+  const [shortBreak, setShortBreak] = useState(false);
+  const lesson = lessons[topic];
+  const papers = paperSamples[topic];
+  useEffect(() => {
+    if (!running) return;
+    const timer = window.setInterval(() => setSeconds((value) => Math.max(0, value - 1)), 1000);
+    return () => window.clearInterval(timer);
+  }, [running]);
+  const copyCitation = async (paper: (typeof papers)[number]) => {
+    const citation = citationStyle === "IEEE"
+      ? `${paper.authors}, “${paper.title},” ${paper.venue}, ${paper.year}. ${paper.url}`
+      : citationStyle === "MLA"
+        ? `${paper.authors}. “${paper.title}.” ${paper.venue}, ${paper.year}, ${paper.url}.`
+        : `${paper.authors} (${paper.year}). ${paper.title}. ${paper.venue}. ${paper.url}`;
+    try { await navigator.clipboard.writeText(citation); toast.success("Citation copied"); }
+    catch { toast.error("Clipboard access isn’t available in this browser"); }
+  };
+  const sendQuestion = (event: FormEvent) => {
+    event.preventDefault();
+    if (!question.trim()) return;
+    setChatAnswer(topic === "Programming 101"
+      ? "Variables give values names, conditions choose which instructions run, loops repeat work, and functions make a task reusable. In this sample, a function can accept inputs and return a result."
+      : "The cell structures work together: the nucleus stores DNA, ribosomes use RNA instructions to build proteins, and mitochondria help provide ATP. The cell membrane regulates exchange with its surroundings.");
+  };
+  const saveReviewer = () => {
+    editNote((current) => `${current.trim()}\n\n${lesson.summary}\n\n${lesson.concepts.map(([name, detail]) => `${name}: ${detail}`).join("\n")}`);
+    setFeature("notes");
+    toast.success("Reviewer saved to sample Notes");
+  };
+  const selectFeature = (selected: DemoFeature) => setFeature(selected);
   return (
     <div className="study-preview" id="preview">
       <div className="preview-top">
-        <div className="window-dots">
-          <i />
-          <i />
-          <i />
-        </div>
+        <div className="window-dots"><i /><i /><i /></div>
         <span>YOUR NEXT LIGHTBULB MOMENT</span>
-        <span className="preview-label">Live demo</span>
+        <span className="preview-label">Live guest demo · no account</span>
       </div>
       <div className="preview-layout">
-        <aside className="preview-side">
+        <nav className="preview-side" aria-label="Guest demo features">
           <PublicBrand />
-          <span className="preview-side-label">MY WORKSPACE</span>
-          <div className="preview-side-active">
-            <BookOpen size={17} /> Programming basics
-          </div>
-          <div>
-            <FileText size={17} /> My notes
-          </div>
-          <div>
-            <Layers size={17} /> Flashcards
-          </div>
-          <div>
-            <Network size={17} /> Mind maps
-          </div>
-          <div className="preview-focus">
-            <Timer size={20} />
-            <b>A little focus goes a long way.</b>
-            <span>Make time for what matters.</span>
-          </div>
-        </aside>
+          <span className="preview-side-label">TRY A FEATURE</span>
+          {demoFeatures.map(({ id, label, icon: Icon }) => (
+            <button key={id} type="button" className={feature === id ? "preview-side-active" : ""} aria-current={feature === id ? "page" : undefined} onClick={() => selectFeature(id)}>
+              <Icon size={16} aria-hidden="true" /> <span>{label}</span>
+            </button>
+          ))}
+          <div className="preview-focus"><Timer size={18} /><b>A little focus goes a long way.</b><span>Make time for what matters.</span></div>
+        </nav>
         <div className="preview-content">
           <div className="preview-heading">
-            <div>
-              <span className="eyebrow">TRY A SAMPLE LESSON</span>
-              <h3>Programming 101.</h3>
-            </div>
-            <span className="preview-topic">
-              <span /> JavaScript
-            </span>
+            <div><span className="eyebrow">TRY A SAMPLE LESSON</span><h3>{topic}.</h3></div>
+            <label className="preview-topic-switch">Sample topic
+              <select aria-label="Sample topic" value={topic} onChange={(event) => setTopic(event.target.value as keyof typeof lessons)}>
+                <option>Programming 101</option><option>Cell Biology</option>
+              </select>
+            </label>
           </div>
-          <div
-            className="preview-tabs"
-            role="tablist"
-            aria-label="Try study tools"
-          >
-            {["Flashcards", "Quick quiz", "Notes"].map((name) => (
-              <button
-                key={name}
-                id={`tab-${name.replaceAll(" ", "-")}`}
-                role="tab"
-                tabIndex={tab === name ? 0 : -1}
-                aria-selected={tab === name}
-                aria-controls="study-demo-panel"
-                onClick={() => setTab(name)}
-                onKeyDown={(event) => {
-                  const names = ["Flashcards", "Quick quiz", "Notes"];
-                  const index = names.indexOf(name);
-                  const next =
-                    event.key === "ArrowRight"
-                      ? (index + 1) % 3
-                      : event.key === "ArrowLeft"
-                        ? (index + 2) % 3
-                        : event.key === "Home"
-                          ? 0
-                          : event.key === "End"
-                            ? 2
-                            : -1;
-                  if (next < 0) return;
-                  event.preventDefault();
-                  setTab(names[next]);
-                  document
-                    .getElementById(`tab-${names[next].replaceAll(" ", "-")}`)
-                    ?.focus();
-                }}
-              >
-                {tab === name && (
-                  <motion.span layoutId="preview-tab" className="tab-pill" />
-                )}
-                <span>{name}</span>
-              </button>
-            ))}
+          <div className="preview-mobile-features" aria-label="Guest demo features">
+            {demoFeatures.map(({ id, label }) => <button key={id} type="button" className={feature === id ? "active" : ""} aria-pressed={feature === id} onClick={() => selectFeature(id)}>{label}</button>)}
           </div>
-          <div
-            className="demo-panel"
-            id="study-demo-panel"
-            role="tabpanel"
-            aria-labelledby={`tab-${tab.replaceAll(" ", "-")}`}
-          >
-            <div hidden={tab !== "Flashcards"}>
-              <FlashcardDemo />
-            </div>
-            <div hidden={tab !== "Quick quiz"}>
-              <QuizDemo />
-            </div>
-            <div hidden={tab !== "Notes"}>
-              <div className="demo-notes">
-                <label htmlFor="preview-note">My programming notes.</label>
-                <textarea
-                  id="preview-note"
-                  name="preview-note"
-                  value={note}
-                  onChange={(e) => edit(e.target.value)}
-                  maxLength={1000}
-                />
-                <small>
-                  This preview stays on this page. Your workspace notes save to
-                  your account.
-                </small>
-              </div>
-            </div>
-          </div>
-          <div className="preview-bottom">
-            <span>
-              <ShieldCheck size={15} /> Sample lesson · no sign-in needed.
-            </span>
-            <span>Small steps. Real understanding.</span>
+          <div className="demo-panel" aria-live="polite">
+            {feature === "reviewer" && <section className="guest-reviewer"><div className="demo-meta"><span><FileText size={14} /> {lesson.source}</span><span>Sample source</span></div><h4>Reviewer Studio</h4>{!reviewerReady ? <><p>Turn this short reading into a clear study reviewer.</p><button className="pub-button" onClick={() => setReviewerReady(true)}><Sparkles size={15} /> Create reviewer</button></> : <><h5>Summary</h5><p>{lesson.summary}</p><h5>Key concepts</h5><ul>{lesson.concepts.map(([term, definition]) => <li key={term}><strong>{term}</strong> — {definition}.</li>)}</ul><button type="button" className="demo-inline-toggle" aria-expanded={showAnswers} onClick={() => setShowAnswers((value) => !value)}>Practice questions {showAnswers ? "−" : "+"}</button>{showAnswers && <ul>{lesson.questions.map(([q, a]) => <li key={q}><strong>Q:</strong> {q}<br /><strong>A:</strong> {a}</li>)}</ul>}<button className="pub-button" onClick={saveReviewer}>Save to Notes</button></>}</section>}
+            {feature === "chat" && <section className="guest-chat"><div className="demo-meta"><span><MessageCircle size={14} /> AI Assistant</span><span>Grounded sample answers</span></div><h4>Ask about {topic}</h4><div className="chat-starters">{["Explain the big idea", "What should I remember?", "Give me an example"].map((prompt) => <button type="button" key={prompt} onClick={() => { setQuestion(prompt); setChatAnswer(topic === "Programming 101" ? "Think of a program as a set of small instructions: variables keep information, conditions make choices, loops repeat steps, and functions group useful behavior." : "A cell is a coordinated system: DNA in the nucleus stores instructions, ribosomes build proteins, and mitochondria help supply ATP."); }}>{prompt}</button>)}</div>{chatAnswer && <div className="guest-chat-answer"><p>{chatAnswer}</p><button type="button" className="citation-chip" onClick={() => setFeature("reviewer")}>{lesson.source} · Open source</button></div>}<form onSubmit={sendQuestion}><label className="sr-only" htmlFor="guest-chat-question">Ask a sample question</label><input id="guest-chat-question" value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="Ask about this sample…" /><button className="pub-button" type="submit">Ask</button></form></section>}
+            {feature === "search" && <section className="guest-search">
+              <div className="demo-meta"><span><Search size={14} /> Academic Search</span><span>Sample results · no live search</span></div>
+              <div className="guest-search-tabs" role="tablist" aria-label="Search results view">{(["Papers", "Answer"] as const).map((name) => <button type="button" role="tab" aria-selected={searchTab === name} key={name} onClick={() => setSearchTab(name)}>{name}</button>)}</div>
+              <label className="sr-only" htmlFor="guest-paper-query">Search sample papers</label><input className="guest-paper-query" id="guest-paper-query" placeholder="Search sample papers…" value={paperQuery} onChange={(event) => setPaperQuery(event.target.value)} />
+              {searchTab === "Answer" ? <div className="guest-chat-answer"><strong>Study overview</strong><p>{lesson.summary}</p><button type="button" className="citation-chip" onClick={() => setFeature("reviewer")}>{lesson.source} · View source</button></div> : <>
+                <div className="year-pills">{["Any time", "Since 2026", "Since 2025", "Since 2023"].map((year) => <button type="button" key={year} className={yearFilter === year ? "active" : ""} aria-pressed={yearFilter === year} onClick={() => { setYearFilter(year); setCustomRange(null); }}>{year}</button>)}<details><summary>Custom range</summary><div><label>From <input aria-label="From year" type="number" min="1900" max="2100" value={yearFrom} onChange={(event) => setYearFrom(event.target.value)} /></label><label>To <input aria-label="To year" type="number" min="1900" max="2100" value={yearTo} onChange={(event) => setYearTo(event.target.value)} /></label><button type="button" onClick={() => { const from = Number(yearFrom) || 1900; const to = Number(yearTo) || new Date().getFullYear(); setCustomRange([Math.min(from, to), Math.max(from, to)]); setYearFilter("Custom range"); }}>Apply</button></div></details></div>
+                <div className="citation-style"><span>Sample papers</span><label>Citation style <select aria-label="Citation style" value={citationStyle} onChange={(event) => setCitationStyle(event.target.value)}><option>APA</option><option>IEEE</option><option>MLA</option></select></label></div>
+                {papers.filter((paper) => (yearFilter === "Any time" || (yearFilter === "Custom range" ? !!customRange && paper.year >= customRange[0] && paper.year <= customRange[1] : paper.year >= Number(yearFilter.replace("Since ", "")))) && `${paper.title} ${paper.authors} ${paper.venue}`.toLowerCase().includes(paperQuery.trim().toLowerCase())).map((paper) => <article className="guest-paper" key={paper.title}><span className="paper-year">{paper.year}</span><p><strong>{paper.title}</strong></p><p className="paper-authors">{paper.authors}</p><small>{paper.venue}</small><blockquote>{citationStyle === "IEEE" ? `${paper.authors}, “${paper.title},” ${paper.venue}, ${paper.year}.` : citationStyle === "MLA" ? `${paper.authors}. “${paper.title}.” ${paper.venue}, ${paper.year}.` : `${paper.authors} (${paper.year}). ${paper.title}. ${paper.venue}.`}</blockquote><button type="button" onClick={() => void copyCitation(paper)}><Clipboard size={13} /> Copy citation</button></article>)}
+                {papers.filter((paper) => (yearFilter === "Any time" || (yearFilter === "Custom range" ? !!customRange && paper.year >= customRange[0] && paper.year <= customRange[1] : paper.year >= Number(yearFilter.replace("Since ", "")))) && `${paper.title} ${paper.authors} ${paper.venue}`.toLowerCase().includes(paperQuery.trim().toLowerCase())).length === 0 && <p className="guest-no-results">No sample papers match these filters.</p>}
+              </>}
+            </section>}
+            {feature === "mindmap" && <section className="guest-mindmap"><div className="demo-meta"><span><Network size={14} /> Concept map</span><span>Tap a concept to explore</span></div><div className="concept-map"><button className="concept-root" onClick={() => setSelectedNode(topic)}>{topic}</button><div>{lesson.concepts.map(([term]) => <button key={term} className={selectedNode === term ? "active" : ""} aria-pressed={selectedNode === term} onClick={() => setSelectedNode(term)}>{term}</button>)}</div></div>{selectedNode && <p className="concept-explanation"><strong>{selectedNode}:</strong> {lesson.concepts.find(([term]) => term === selectedNode)?.[1] ?? lesson.summary}</p>}</section>}
+            <div hidden={feature !== "flashcards"}><FlashcardDemo key={topic} topic={topic} /></div>
+            <div hidden={feature !== "quiz"}><QuizDemo key={topic} topic={topic} /></div>
+            {feature === "notes" && <div className="demo-notes"><label htmlFor="preview-note">My {topic} notes</label><textarea id="preview-note" name="preview-note" value={note} onChange={(event) => editNote(event.target.value)} maxLength={4000} /><small>Sample notes stay in this page and are not sent to an account.</small></div>}
+            {feature === "focus" && <section className="guest-focus"><div className="demo-meta"><span><Timer size={14} /> Focus Timer</span><span>Runs locally in this preview</span></div><div className="guest-timer" role="timer" aria-live="off">{String(Math.floor(seconds / 60)).padStart(2, "0")}:{String(seconds % 60).padStart(2, "0")}</div><div className="focus-actions"><button type="button" className="pub-button" onClick={() => setRunning((value) => !value)}>{running ? <Pause size={14} /> : <Play size={14} />}{running ? "Pause" : "Start"}</button><button type="button" onClick={() => { setRunning(false); setSeconds(shortBreak ? 5 * 60 : 25 * 60); }}>Reset</button><button type="button" aria-pressed={shortBreak} onClick={() => { setShortBreak((value) => !value); setRunning(false); setSeconds(shortBreak ? 25 * 60 : 5 * 60); }}>{shortBreak ? "Short break · 5 min" : "Focus · 25 min"}</button></div></section>}
           </div>
         </div>
       </div>
+      <div className="preview-bottom guest-sandbox"><span><ShieldCheck size={15} /> No sign-in needed — try every feature right here.</span><Link to="/signup">Create a free account to upload your own files &amp; save to cloud. Start free →</Link></div>
     </div>
   );
 }
 export function Landing() {
   const [menu, showMenu] = useState(false);
   const [animationPaused, pauseAnimation] = useState(false);
+  const [topic, setTopic] = useState<keyof typeof lessons>("Programming 101");
+  const [feature, setFeature] = useState<DemoFeature>("flashcards");
+  const [expandedNotebook, setExpandedNotebook] = useState<string | null>(null);
+  const [tipRevealed, setTipRevealed] = useState(false);
+  const [miniTimerRunning, setMiniTimerRunning] = useState(false);
+  const [miniTimerSeconds, setMiniTimerSeconds] = useState(25 * 60);
+  const { available: canInstall, installed, promptInstall } = usePWAInstall();
+  const navigate = useNavigate();
   useEffect(() => {
     document.title = "CdMento — Make room for your next lightbulb moment";
     return initScrollEffects(document.querySelector(".playful-landing"));
   }, []);
+  useEffect(() => {
+    if (!miniTimerRunning) return;
+    const timer = window.setInterval(() => setMiniTimerSeconds((value) => Math.max(0, value - 1)), 1000);
+    return () => window.clearInterval(timer);
+  }, [miniTimerRunning]);
+  const openGetApp = async () => {
+    if (installed) {
+      toast("CdMento is installed ✓", { action: { label: "Open Workspace", onClick: () => navigate("/workspace") } });
+      return;
+    }
+    if (canInstall) {
+      const accepted = await promptInstall();
+      if (accepted) toast.success("CdMento installed ✓", { action: { label: "Open Workspace", onClick: () => navigate("/workspace") } });
+      return;
+    }
+    navigate("/get-app");
+  };
   return (
     <div
       className={`public-site playful-landing${animationPaused ? " motion-paused" : ""}`}
@@ -236,9 +268,7 @@ export function Landing() {
           <a href="#how-it-works" onClick={() => showMenu(false)}>
             How it works
           </a>
-          <Link to="/get-app" onClick={() => showMenu(false)}>
-            Get the app <span className="soon-dot" />
-          </Link>
+          <button type="button" onClick={() => { showMenu(false); void openGetApp(); }}>Get the app</button>
         </nav>
         <div className="public-header-actions">
           <ThemeToggle />
@@ -369,7 +399,7 @@ export function Landing() {
             transition={{ duration: 0.6, delay: 0.15 }}
             className="preview-wrap"
           >
-            <StudyPreview />
+            <StudyPreview topic={topic} setTopic={setTopic} feature={feature} setFeature={setFeature} />
           </motion.div>
         </section>
         <section className="tools-strip" aria-label="Your study toolkit">
@@ -422,24 +452,26 @@ export function Landing() {
                 className="mini-notebooks"
                 aria-label="Example notebook organization"
               >
-                <div>
+                <button type="button" aria-expanded={expandedNotebook === "Biology notes"} aria-controls="biology-notebook-items" onClick={() => setExpandedNotebook(expandedNotebook === "Biology notes" ? null : "Biology notes")}>
                   <span className="mini-book violet">
                     <BookOpen />
                   </span>
                   <span>
                     Biology notes<small>Everything, in its place</small>
                   </span>
-                  <ChevronDown size={15} />
-                </div>
-                <div>
+                  <ChevronDown size={15} className={expandedNotebook === "Biology notes" ? "rotated" : ""} />
+                </button>
+                {expandedNotebook === "Biology notes" && <div id="biology-notebook-items" className="notebook-contents"><span>Cell Structure.txt</span><span>Cell Structure Review</span><span>12 Flashcards</span><button type="button" onClick={() => { setTopic("Cell Biology"); setFeature("reviewer"); document.getElementById("preview")?.scrollIntoView({ behavior: "smooth" }); }}>Try in live demo →</button></div>}
+                <button type="button" aria-expanded={expandedNotebook === "Design principles"} aria-controls="design-notebook-items" onClick={() => setExpandedNotebook(expandedNotebook === "Design principles" ? null : "Design principles")}>
                   <span className="mini-book peach">
                     <BookOpen />
                   </span>
                   <span>
                     Design principles<small>Room for your next idea</small>
                   </span>
-                  <ChevronDown size={15} />
-                </div>
+                  <ChevronDown size={15} className={expandedNotebook === "Design principles" ? "rotated" : ""} />
+                </button>
+                {expandedNotebook === "Design principles" && <div id="design-notebook-items" className="notebook-contents"><span>Visual Hierarchy.pdf</span><span>Color Contrast Notes</span><button type="button" onClick={() => { setTopic("Programming 101"); setFeature("notes"); document.getElementById("preview")?.scrollIntoView({ behavior: "smooth" }); }}>Try in live demo →</button></div>}
                 <span className="example-caption">
                   Example notebooks · you create your own
                 </span>
@@ -460,15 +492,15 @@ export function Landing() {
                 Practice with flashcards and quizzes. Find the gaps, revisit the
                 tricky bits, and learn one question at a time.
               </p>
-              <div className="mini-card-stack" aria-hidden="true">
+              <button type="button" className={`mini-card-stack${tipRevealed ? " revealed" : ""}`} aria-label={tipRevealed ? "Hide study tip" : "Reveal study tip"} aria-pressed={tipRevealed} onClick={() => setTipRevealed((value) => !value)}>
                 <div />
                 <div />
                 <div>
                   <Sparkles size={21} />
-                  <b>Oh, now it clicks.</b>
-                  <span>A little progress, every day.</span>
+                  <b>{tipRevealed ? "Study tip" : "Oh, now it clicks."}</b>
+                  <span>{tipRevealed ? "Try recalling the answer before you flip." : "A little progress, every day."}</span>
                 </div>
-              </div>
+              </button>
             </motion.article>
             <motion.article {...fade} className="feature-block feature-focus">
               <span className="feature-symbol mint">
@@ -483,22 +515,22 @@ export function Landing() {
                 Set a focus timer, make space for a break, and give your
                 attention to the task in front of you.
               </p>
-              <div className="mini-timer" aria-hidden="true">
+              <div className="mini-timer">
                 <svg viewBox="0 0 120 120">
                   <circle cx="60" cy="60" r="52" />
                   <circle cx="60" cy="60" r="52" />
                 </svg>
                 <span>
-                  <b>25:00</b>
+                  <b>{String(Math.floor(miniTimerSeconds / 60)).padStart(2, "0")}:{String(miniTimerSeconds % 60).padStart(2, "0")}</b>
                   <small>TIME TO FOCUS</small>
                 </span>
+                <button type="button" aria-label={miniTimerRunning ? "Pause focus preview timer" : "Start focus preview timer"} onClick={() => setMiniTimerRunning((value) => !value)}>{miniTimerRunning ? <Pause size={14} /> : <Play size={14} />}</button>
               </div>
             </motion.article>
           </div>
           <p className="ai-development-note">
-            AI-assisted reviewers, flashcards, quizzes, mind maps, and
-            source-grounded chat are available in the workspace once a free-tier
-            provider is connected. Provider switching is automatic.
+            AI reviewers, source-grounded chat, academic search, flashcards,
+            quizzes, and mind maps — all ready in one free workspace.
           </p>
         </section>
         <section id="how-it-works" className="public-section how-section">
@@ -545,9 +577,7 @@ export function Landing() {
           labels={false}
         >
           <div className="final-cta-content">
-            <span className="footer-spark" aria-hidden="true">
-              ✧
-            </span>
+            <span className="footer-spark" aria-hidden="true"><Sparkles size={34} /></span>
             <h2>
               Let’s make room
               <br />
@@ -557,20 +587,13 @@ export function Landing() {
               Start your next chapter <ArrowRight size={18} />
             </Link>
             <p>Your materials. Your pace. Your CdMento.</p>
-            <button
-              className="footer-motion-toggle"
-              aria-pressed={animationPaused}
-              onClick={() => pauseAnimation(!animationPaused)}
-            >
-              {animationPaused ? <Play size={13} /> : <Pause size={13} />}
-              {animationPaused ? "Resume background" : "Pause background"}
-            </button>
           </div>
         </TopoBackground>
       </main>
       <footer className="public-footer">
         <PublicBrand />
         <span>A little curiosity goes a long way.</span>
+        <nav aria-label="Footer navigation"><a href="#features">Why CdMento</a><a href="#preview">Live Demo</a><button type="button" onClick={() => void openGetApp()}>Get the App</button><Link to="/login">Log in</Link><Link to="/signup">Start learning</Link></nav>
         <a href="#landing-content">Back to top ↑</a>
         <small>© {new Date().getFullYear()} CdMento</small>
       </footer>
@@ -578,9 +601,18 @@ export function Landing() {
   );
 }
 export function GetAppPage() {
+  const { available, installed, promptInstall } = usePWAInstall();
+  const navigate = useNavigate();
   useEffect(() => {
     document.title = "Get the app — CdMento";
   }, []);
+  const install = async () => {
+    if (installed) {
+      toast("CdMento is installed ✓", { action: { label: "Open Workspace", onClick: () => navigate("/workspace") } });
+      return;
+    }
+    if (await promptInstall()) toast.success("CdMento installed ✓", { action: { label: "Open Workspace", onClick: () => navigate("/workspace") } });
+  };
   return (
     <div className="public-site get-app-site">
       <header className="public-header">
@@ -596,39 +628,17 @@ export function GetAppPage() {
         <section id="download" className="public-section download-section">
           <div className="download-copy">
             <span className="eyebrow">A LITTLE LEARNING. ANYWHERE.</span>
-            <h1>
-              Your study buddy.
-              <br />
-              Soon, in your pocket.
-            </h1>
-            <p>
-              We’re working on a CdMento mobile app so your next study session
-              can happen wherever life takes you.
-            </p>
-            <div className="platform-badges">
-              <span>
-                <Smartphone size={22} />
-                <span>
-                  iOS app<small>Coming soon</small>
-                </span>
-              </span>
-              <span>
-                <Smartphone size={22} />
-                <span>
-                  Android app<small>Coming soon</small>
-                </span>
-              </span>
-            </div>
-            <Link to="/signup" className="download-web-link">
-              Start with the web app <ArrowRight size={16} />
-            </Link>
+            <h1>Your study space.<br />One tap away.</h1>
+            <p>Install CdMento as a home-screen shortcut. Your study workspace opens in a clean app-like window—no APK required.</p>
+            {installed ? <div className="install-available"><CheckCircle2 size={18} /> CdMento is installed ✓</div> : available ? <button type="button" className="pub-button" onClick={() => void install()}><Smartphone size={17} /> Install CdMento</button> : <div className="install-guide"><h2>Install in two steps</h2><ol><li><strong>Chrome, Edge, or Brave:</strong> open the browser menu (⋮), then choose <em>Install CdMento</em> or <em>Add to Home screen</em>.</li><li><strong>iPhone or iPad:</strong> in Safari, tap Share, then <em>Add to Home Screen</em>.</li></ol><p>If you don’t see the install option yet, open this page in a supported browser and try again.</p></div>}
+            <Link to="/workspace" className="download-web-link">Open Web App <ArrowRight size={16} /></Link>
           </div>
           <div
             className="phone-scene"
             aria-label="Concept preview of the future CdMento mobile app"
           >
             <span className="phone-orbit" />
-            <span className="phone-spark">✦</span>
+            <span className="phone-spark"><Sparkles size={20} /></span>
             <div className="phone-frame">
               <div className="phone-notch" />
               <PublicBrand />
@@ -664,7 +674,7 @@ export function GetAppPage() {
                   Focus
                 </div>
               </div>
-              <span className="phone-concept">MOBILE APP CONCEPT</span>
+              <span className="phone-concept">INSTALLABLE WEB APP</span>
             </div>
           </div>
         </section>

@@ -22,6 +22,8 @@ describe("public site and authentication", () => {
     );
     expect(document.documentElement.dataset.publicTheme).toBe("dark");
     expect(localStorage.getItem("cdmento-public-theme")).toBe("dark");
+    await user.click(screen.getByRole("link", { name: "Try the live demo" }));
+    expect(document.documentElement.dataset.publicTheme).toBe("dark");
     view.unmount();
     page(<Root />, "/get-app");
     expect(
@@ -59,7 +61,7 @@ describe("public site and authentication", () => {
   it("describes available AI tools without claiming they are coming soon", () => {
     page(<Landing />);
     expect(
-      screen.getByText(/AI-assisted reviewers, flashcards, quizzes, mind maps/),
+      screen.getByText(/AI reviewers, source-grounded chat, academic search/),
     ).toBeTruthy();
     expect(
       screen.queryByText(/AI-assisted study tools are coming soon/),
@@ -81,7 +83,7 @@ describe("public site and authentication", () => {
     expect(
       screen.getByRole("button", { name: "Reveal flashcard answer" }),
     ).toBeTruthy();
-    await user.click(screen.getByRole("tab", { name: "Quick quiz" }));
+    await user.click(screen.getAllByRole("button", { name: "Quick Quiz" }).at(-1)!);
     expect(
       (
         screen.getByRole("button", {
@@ -98,9 +100,9 @@ describe("public site and authentication", () => {
         }) as HTMLButtonElement
       ).disabled,
     ).toBe(true);
-    await user.click(screen.getByRole("tab", { name: "Flashcards" }));
+    await user.click(screen.getAllByRole("button", { name: "Flashcards" }).at(-1)!);
     expect(screen.getByText("Card 2 of 5")).toBeTruthy();
-    await user.click(screen.getByRole("tab", { name: "Quick quiz" }));
+    await user.click(screen.getAllByRole("button", { name: "Quick Quiz" }).at(-1)!);
     await user.click(screen.getByRole("button", { name: "Next question" }));
     for (const answer of ['B: "Hello"', "B: 5", "B: 3 times", "C: 8"]) {
       await user.click(screen.getByRole("button", { name: answer }));
@@ -116,6 +118,42 @@ describe("public site and authentication", () => {
     );
     expect(screen.getByText("Question 1 of 5")).toBeTruthy();
     expect(screen.getByText("0 correct so far")).toBeTruthy();
+  });
+  it("lets guests create and save a reviewer into editable sample notes", async () => {
+    const user = userEvent.setup();
+    page(<Landing />);
+    await user.click(screen.getAllByRole("button", { name: "Sources & Reviewer" }).at(-1)!);
+    await user.click(screen.getByRole("button", { name: /Create reviewer/ }));
+    expect(screen.getByText("Summary")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: /Practice questions/ }));
+    expect(screen.getByText(/What does a variable do/)).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Save to Notes" }));
+    expect((screen.getByLabelText("My Programming 101 notes") as HTMLTextAreaElement).value).toContain("Programs combine data and instructions");
+  });
+  it("provides source-grounded guest chat and sample paper search with citation styles", async () => {
+    const user = userEvent.setup();
+    page(<Landing />);
+    await user.click(screen.getAllByRole("button", { name: "AI Chat" }).at(-1)!);
+    await user.click(screen.getByRole("button", { name: "Explain the big idea" }));
+    expect(screen.getByText(/Think of a program as a set of small instructions/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Open source/ })).toBeTruthy();
+    await user.click(screen.getAllByRole("button", { name: "Academic Search" }).at(-1)!);
+    expect(screen.getByRole("tab", { name: "Papers" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByText("Structure and Interpretation of Computer Programs")).toBeTruthy();
+    await user.selectOptions(screen.getByLabelText("Citation style"), "IEEE");
+    expect(screen.getByText(/H\. Abelson & G\. J\. Sussman, “Structure and Interpretation/)).toBeTruthy();
+    await user.click(screen.getByRole("tab", { name: "Answer" }));
+    expect(screen.getByText("Study overview")).toBeTruthy();
+  });
+  it("switches guest sample topics and exposes an interactive mind map", async () => {
+    const user = userEvent.setup();
+    page(<Landing />);
+    await user.selectOptions(screen.getByLabelText("Sample topic"), "Cell Biology");
+    await user.click(screen.getAllByRole("button", { name: "Mind Maps" }).at(-1)!);
+    await user.click(screen.getByRole("button", { name: /^Mitochondria$/ }));
+    expect(screen.getByText(/release energy and produce ATP/)).toBeTruthy();
+    await user.click(screen.getAllByRole("button", { name: "Flashcards" }).at(-1)!);
+    expect(screen.getByText("What does the nucleus do?")).toBeTruthy();
   });
   it("validates signup passwords before making an account request", async () => {
     const user = userEvent.setup();
@@ -168,18 +206,27 @@ describe("public site and authentication", () => {
         .getByRole("button", { name: "Close navigation" })
         .getAttribute("aria-expanded"),
     ).toBe("true");
-    const appLink = screen.getByRole("link", { name: "Get the app" });
-    expect(appLink.getAttribute("href")).toBe("/get-app");
+    const appLink = screen.getByRole("button", { name: "Get the app" });
     fireEvent.click(appLink);
     expect(
       await screen.findByRole("heading", {
         level: 1,
-        name: /Your study buddy/,
+        name: /Your study space/,
       }),
     ).toBeTruthy();
-    expect(screen.getAllByText("Coming soon")).toHaveLength(2);
-    expect(
-      screen.queryByRole("link", { name: /App Store|Google Play/ }),
-    ).toBeNull();
+    expect(screen.getByText(/Chrome, Edge, or Brave/)).toBeTruthy();
+    expect(screen.getByText(/Safari/)).toBeTruthy();
+  });
+  it("uses the browser install prompt when the PWA event is available", async () => {
+    const user = userEvent.setup();
+    page(<Root />);
+    const prompt = vi.fn().mockResolvedValue(undefined);
+    const installEvent = Object.assign(new Event("beforeinstallprompt", { cancelable: true }), {
+      prompt,
+      userChoice: Promise.resolve({ outcome: "accepted" as const, platform: "web" }),
+    });
+    fireEvent(window, installEvent);
+    await user.click(screen.getByRole("button", { name: "Get the app" }));
+    expect(prompt).toHaveBeenCalledOnce();
   });
 });

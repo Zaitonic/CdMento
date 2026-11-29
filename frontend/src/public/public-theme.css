@@ -389,10 +389,12 @@
   background: #a9c0af1c;
   color: #b3cbb9;
 }
-:root[data-public-theme="dark"] .public-site .mini-notebooks > div {
+:root[data-public-theme="dark"] .public-site .mini-notebooks > div,
+:root[data-public-theme="dark"] .public-site .mini-notebooks > button {
   background: #252d32;
   border-color: #414c53;
 }
+:root[data-public-theme="dark"] .public-site .mini-notebooks > button > svg:last-child { color: #a5b0b6; }
 :root[data-public-theme="dark"] .public-site .mini-notebooks small,
 :root[data-public-theme="dark"] .public-site .example-caption {
   color: #9aaab2;
@@ -750,17 +752,14 @@
 }
 .playful-landing .scroll-reveal {
   opacity: 0;
-  translate: 0 28px;
-  filter: blur(3px);
+  translate: 0 12px;
   transition:
-    opacity 0.7s ease,
-    translate 0.7s cubic-bezier(0.2, 0.65, 0.3, 1),
-    filter 0.7s ease;
+    opacity 0.24s ease-out,
+    translate 0.24s ease-out;
 }
 .playful-landing .scroll-reveal.is-revealed {
   opacity: 1;
   translate: 0 0;
-  filter: blur(0);
 }
 .playful-landing :is(#preview, #features, #how-it-works) {
   scroll-margin-top: 112px;
@@ -848,6 +847,73 @@ html.public-theme-transition::view-transition-group(root) {
 }
 :root[data-public-theme="light"] .final-cta-content > .footer-spark {
   color: #9472bd;
+}
+
+:root[data-public-theme="dark"] .public-site .guest-reviewer,
+:root[data-public-theme="dark"] .public-site .guest-chat,
+:root[data-public-theme="dark"] .public-site .guest-search,
+:root[data-public-theme="dark"] .public-site .guest-mindmap,
+:root[data-public-theme="dark"] .public-site .guest-focus,
+:root[data-public-theme="dark"] .public-site .install-guide {
+  color: #f2f0e9;
+  background: #20272a;
+  border-color: #424c50;
+}
+:root[data-public-theme="dark"] .public-site .guest-reviewer p,
+:root[data-public-theme="dark"] .public-site .guest-reviewer li,
+:root[data-public-theme="dark"] .public-site .guest-chat-answer p,
+:root[data-public-theme="dark"] .public-site .guest-sandbox > span {
+  color: #d0d4d1;
+}
+:root[data-public-theme="dark"] .public-site .guest-chat input,
+:root[data-public-theme="dark"] .public-site .preview-topic-switch select,
+:root[data-public-theme="dark"] .public-site .citation-style select,
+:root[data-public-theme="dark"] .public-site .guest-paper > button,
+:root[data-public-theme="dark"] .public-site .concept-map button,
+:root[data-public-theme="dark"] .public-site .mini-timer > button {
+  color: #f2f0e9;
+  background: #171e21;
+  border-color: #4b565a;
+}
+:root[data-public-theme="dark"] .public-site .chat-starters button,
+:root[data-public-theme="dark"] .public-site .year-pills > button,
+:root[data-public-theme="dark"] .public-site .year-pills summary,
+:root[data-public-theme="dark"] .public-site .focus-actions > button:not(.pub-button) {
+  color: #ded8e7;
+  background: #272d32;
+  border-color: #495159;
+}
+:root[data-public-theme="dark"] .public-site .guest-paper .paper-authors,
+:root[data-public-theme="dark"] .public-site .citation-chip,
+:root[data-public-theme="dark"] .public-site .guest-sandbox > a {
+  color: #d9bd8a;
+}
+:root[data-public-theme="dark"] .public-site .paper-year {
+  color: #f4dcaf;
+  background: #51452f;
+}
+:root[data-public-theme="dark"] .public-site .mini-card-stack span {
+  color: #d3ded3;
+}
+:root[data-public-theme="dark"] .public-site .guest-search-tabs { border-color: #424c50; }
+:root[data-public-theme="dark"] .public-site .guest-search-tabs button[aria-selected="true"] { color: #f1d59f; border-color: #e7b66c; }
+:root[data-public-theme="dark"] .public-site .guest-paper-query { color: #f2f0e9; background: #171e21; border-color: #4b565a; }
+:root[data-public-theme="dark"] .public-site .guest-paper blockquote,
+:root[data-public-theme="dark"] .public-site .guest-no-results { color: #c3c8c4; }
+:root[data-public-theme="dark"] .public-site .year-pills > button.active { color: #171b1e; background: #e7b66c; border-color: #e7b66c; }
+:root[data-public-theme="dark"] .public-site .install-guide p,
+:root[data-public-theme="dark"] .public-site .install-guide ol {
+  color: #d3d8d6;
+}
+:root[data-public-theme="dark"] .public-site .preview-mobile-features button {
+  color: #e2ddd2;
+  background: #20272a;
+  border-color: #4b5558;
+}
+:root[data-public-theme="dark"] .public-site .preview-mobile-features button.active {
+  color: #171b1e;
+  background: #e7b66c;
+  border-color: #e7b66c;
 }
 :root[data-public-theme="light"] .final-cta-content > p {
   color: #81708d;

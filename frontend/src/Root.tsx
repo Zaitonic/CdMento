@@ -22,6 +22,7 @@ import {
 import { api } from "./lib/api";
 import { safeNext } from "./lib/paths";
 import { PublicThemeProvider } from "./public/PublicTheme";
+import { PWAInstallProvider } from "./public/PWAInstall";
 import "./style.css";
 import "./public/public.css";
 import "./public/public-theme.css";
@@ -150,6 +151,7 @@ export default function Root() {
   return (
     <MotionConfig reducedMotion="user">
       <PublicThemeProvider>
+        <PWAInstallProvider>
         <SessionProvider>
           <Routes>
             <Route path="/" element={<Landing />} />
@@ -166,6 +168,7 @@ export default function Root() {
           </Routes>
           <Toaster richColors position="top-right" offset="88px" />
         </SessionProvider>
+        </PWAInstallProvider>
       </PublicThemeProvider>
     </MotionConfig>
   );

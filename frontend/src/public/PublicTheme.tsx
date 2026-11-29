@@ -3,12 +3,10 @@ import {
   useContext,
   useEffect,
   useLayoutEffect,
-  useRef,
   useState,
   type ReactNode,
 } from "react";
 import { Moon, Sun } from "lucide-react";
-import { flushSync } from "react-dom";
 type Theme = "light" | "dark";
 const KEY = "cdmento-public-theme";
 const ThemeContext = createContext({
@@ -17,7 +15,6 @@ const ThemeContext = createContext({
 });
 export const usePublicTheme = () => useContext(ThemeContext);
 export function PublicThemeProvider({ children }: { children: ReactNode }) {
-  const activeTransition = useRef<ViewTransition | null>(null);
   const [theme, setTheme] = useState<Theme>(() => {
     try {
       return localStorage.getItem(KEY) === "dark" ? "dark" : "light";
@@ -52,26 +49,7 @@ export function PublicThemeProvider({ children }: { children: ReactNode }) {
   }, []);
   function toggle() {
     const next: Theme = theme === "light" ? "dark" : "light";
-    activeTransition.current?.skipTransition();
-    if (
-      !document.startViewTransition ||
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches
-    ) {
-      setTheme(next);
-      return;
-    }
-    document.documentElement.classList.add("public-theme-transition");
-    const transition = document.startViewTransition(() => {
-      flushSync(() => setTheme(next));
-    });
-    activeTransition.current = transition;
-    transition.finished
-      .catch(() => {})
-      .finally(() => {
-        if (activeTransition.current !== transition) return;
-        activeTransition.current = null;
-        document.documentElement.classList.remove("public-theme-transition");
-      });
+    setTheme(next);
   }
   return (
     <ThemeContext.Provider

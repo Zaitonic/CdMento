@@ -94,12 +94,28 @@ const questions = [
   },
 ];
 
-export function FlashcardDemo() {
+const biologyCards = [
+  { topic: "Cell structure", question: "What does the nucleus do?", answer: "It stores DNA and helps direct the cell’s activities.", code: "DNA → instructions", detail: "Most eukaryotic cells have one nucleus." },
+  { topic: "Mitochondria", question: "Why are mitochondria important?", answer: "They release usable energy from nutrients through cellular respiration.", code: "nutrients → ATP", detail: "ATP powers many cell processes." },
+  { topic: "Ribosomes", question: "What do ribosomes build?", answer: "Proteins, by joining amino acids in the order specified by RNA.", code: "RNA → protein", detail: "Ribosomes can float freely or attach to rough ER." },
+  { topic: "Cell membrane", question: "What is the membrane’s role?", answer: "It controls what enters and leaves the cell.", code: "selective barrier", detail: "Its structure is a flexible phospholipid bilayer." },
+  { topic: "Cytoplasm", question: "Where does much cell activity happen?", answer: "In the cytoplasm, the fluid and structures inside the membrane.", code: "cytoplasm = interior", detail: "Organelles are suspended in the cytoplasm." },
+];
+const biologyQuestions = [
+  { topic: "Nucleus", question: "Which molecule carries most genetic instructions?", code: null, options: ["DNA", "ATP", "Glucose"], correct: 0, explanation: "DNA stores the genetic instructions used by the cell." },
+  { topic: "Mitochondria", question: "Which organelle helps make ATP?", code: null, options: ["Ribosome", "Mitochondrion", "Nucleus"], correct: 1, explanation: "Mitochondria release energy from nutrients and make ATP." },
+  { topic: "Ribosomes", question: "What do ribosomes synthesize?", code: null, options: ["Proteins", "Lipids", "DNA"], correct: 0, explanation: "Ribosomes translate RNA instructions into proteins." },
+  { topic: "Cell membrane", question: "What does a selectively permeable membrane do?", code: null, options: ["Controls movement in and out", "Stores all DNA", "Makes every protein"], correct: 0, explanation: "The membrane regulates which substances cross it." },
+  { topic: "Cytoplasm", question: "Where are many organelles suspended?", code: null, options: ["Cell wall", "Cytoplasm", "Nucleolus"], correct: 1, explanation: "Organelles sit within the cell’s cytoplasm." },
+];
+
+export function FlashcardDemo({ topic = "Programming 101" }: { topic?: string }) {
   const [index, setIndex] = useState(0);
   const [flipped, flip] = useState(false);
-  const card = cards[index];
+  const deck = topic === "Cell Biology" ? biologyCards : cards;
+  const card = deck[index];
   function move(step: number) {
-    setIndex((i) => Math.max(0, Math.min(cards.length - 1, i + step)));
+    setIndex((i) => Math.max(0, Math.min(deck.length - 1, i + step)));
     flip(false);
   }
   return (
@@ -109,7 +125,7 @@ export function FlashcardDemo() {
           <Layers size={14} /> {card.topic}
         </span>
         <span aria-live="polite">
-          Card {index + 1} of {cards.length}
+          Card {index + 1} of {deck.length}
         </span>
       </div>
       <button
@@ -153,13 +169,13 @@ export function FlashcardDemo() {
           <ArrowLeft size={15} /> Previous
         </button>
         <span className="demo-card-dots" aria-hidden="true">
-          {cards.map((_, i) => (
+          {deck.map((_, i) => (
             <i key={i} className={i === index ? "active" : ""} />
           ))}
         </span>
         <button
           aria-label="Next flashcard"
-          disabled={index === cards.length - 1}
+          disabled={index === deck.length - 1}
           onClick={() => move(1)}
         >
           Next <ArrowRight size={15} />
@@ -169,15 +185,16 @@ export function FlashcardDemo() {
   );
 }
 
-export function QuizDemo() {
+export function QuizDemo({ topic = "Programming 101" }: { topic?: string }) {
   const [index, setIndex] = useState(0);
   const [answers, setAnswers] = useState<number[]>([]);
   const [done, finish] = useState(false);
-  const question = questions[index];
+  const quiz = topic === "Cell Biology" ? biologyQuestions : questions;
+  const question = quiz[index];
   const chosen = answers[index];
   const answered = chosen !== undefined;
   const score = answers.reduce(
-    (total, answer, i) => total + Number(answer === questions[i].correct),
+    (total, answer, i) => total + Number(answer === quiz[i].correct),
     0,
   );
   function restart() {
@@ -193,10 +210,10 @@ export function QuizDemo() {
         </span>
         <span className="eyebrow">ONE LITTLE LESSON. A BIG FIRST STEP.</span>
         <h4>
-          You scored {score} out of {questions.length}!
+          You scored {score} out of {quiz.length}!
         </h4>
         <p>
-          {score === questions.length
+          {score === quiz.length
             ? "You’ve got the basics. Keep that curiosity going!"
             : "Every answer is a chance to learn. Review the explanations and give it another go."}
         </p>
@@ -213,7 +230,7 @@ export function QuizDemo() {
       <div className="demo-meta">
         <span>{question.topic}</span>
         <span aria-live="polite">
-          Question {index + 1} of {questions.length}
+          Question {index + 1} of {quiz.length}
         </span>
       </div>
       <div
@@ -222,10 +239,10 @@ export function QuizDemo() {
         aria-label="Quiz progress"
         aria-valuenow={answers.length}
         aria-valuemin={0}
-        aria-valuemax={questions.length}
+        aria-valuemax={quiz.length}
       >
         <span
-          style={{ width: `${(answers.length / questions.length) * 100}%` }}
+          style={{ width: `${(answers.length / quiz.length) * 100}%` }}
         />
       </div>
       <h4>{question.question}</h4>
@@ -287,10 +304,10 @@ export function QuizDemo() {
         <button
           disabled={!answered}
           onClick={() =>
-            index === questions.length - 1 ? finish(true) : setIndex(index + 1)
+            index === quiz.length - 1 ? finish(true) : setIndex(index + 1)
           }
         >
-          {index === questions.length - 1 ? "See my score" : "Next question"}
+          {index === quiz.length - 1 ? "See my score" : "Next question"}
           <ArrowRight size={15} />
         </button>
       </div>
