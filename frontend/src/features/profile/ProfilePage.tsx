@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
-import { BookOpen, LogOut, Save, Sparkles } from "lucide-react";
+import { BookOpen, LogOut, MessageSquare, Save, Sparkles } from "lucide-react";
 import { useSession, avatarSymbols } from "../../lib/Session";
 import { useStore } from "../../lib/store";
+import { api } from "../../lib/api";
+import { toast } from "sonner";
 import "./profile.css";
 
 const colors = ["purple", "blue", "green", "orange", "pink"];
@@ -13,6 +15,11 @@ export default function ProfilePage() {
   const [leaving, setLeaving] = useState(false);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
+  const [reportCategory, setReportCategory] = useState("Bug report");
+  const [reportSubject, setReportSubject] = useState("");
+  const [reportMessage, setReportMessage] = useState("");
+  const [reportSubmitting, setReportSubmitting] = useState(false);
+  const [reportError, setReportError] = useState("");
   useEffect(() => {
     setDraft(session.account);
   }, [session.account]);
@@ -216,6 +223,98 @@ export default function ProfilePage() {
           </div>
         </form>
       </div>
+      <form
+        className="profile-support profile-form"
+        onSubmit={async (event) => {
+          event.preventDefault();
+          const subject = reportSubject.trim();
+          const message = reportMessage.trim();
+          if (!subject || !message) {
+            setReportError("Add a subject and description before submitting.");
+            return;
+          }
+          setReportSubmitting(true);
+          setReportError("");
+          try {
+            await api("/feedback", {
+              method: "POST",
+              body: JSON.stringify({
+                category: reportCategory,
+                subject,
+                message,
+              }),
+            });
+            setReportSubject("");
+            setReportMessage("");
+            setReportCategory("Bug report");
+            toast.success("Report submitted — our team will review it.");
+          } catch (submitError) {
+            setReportError(
+              submitError instanceof Error
+                ? submitError.message
+                : "Could not submit your report. Please try again.",
+            );
+          } finally {
+            setReportSubmitting(false);
+          }
+        }}
+      >
+        <div className="profile-support-heading">
+          <div>
+            <h2>
+              <MessageSquare size={19} aria-hidden="true" /> Report a Bug &amp;
+              Support
+            </h2>
+            <p>Tell us what happened or how we can improve CdMento.</p>
+          </div>
+        </div>
+        <label>
+          Category
+          <select
+            value={reportCategory}
+            disabled={reportSubmitting}
+            onChange={(event) => setReportCategory(event.target.value)}
+          >
+            <option>Bug report</option>
+            <option>Support / Inquiry</option>
+            <option>Feature request</option>
+          </select>
+        </label>
+        <label>
+          Subject
+          <input
+            required
+            maxLength={150}
+            value={reportSubject}
+            disabled={reportSubmitting}
+            onChange={(event) => setReportSubject(event.target.value)}
+            placeholder="A short summary"
+          />
+        </label>
+        <label>
+          Description
+          <textarea
+            required
+            maxLength={3000}
+            rows={5}
+            value={reportMessage}
+            disabled={reportSubmitting}
+            onChange={(event) => setReportMessage(event.target.value)}
+            placeholder="Describe the issue or question in a little more detail…"
+          />
+        </label>
+        {reportError && (
+          <p role="alert" className="field-error">
+            {reportError}
+          </p>
+        )}
+        <div className="profile-form-actions">
+          <button className="primary" disabled={reportSubmitting}>
+            <MessageSquare size={16} aria-hidden="true" />
+            {reportSubmitting ? "Submitting…" : "Submit Report"}
+          </button>
+        </div>
+      </form>
       <div className="profile-account">
         <div>
           <h2>Account</h2>

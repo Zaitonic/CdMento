@@ -176,7 +176,8 @@
   margin-top: 20px;
 }
 .profile-form input,
-.profile-form textarea {
+.profile-form textarea,
+.profile-form select {
   display: block;
   width: 100%;
   box-sizing: border-box;
@@ -192,6 +193,21 @@
 .profile-form textarea {
   resize: vertical;
   min-height: 90px;
+}
+.profile-support {
+  margin-top: 24px;
+}
+.profile-support-heading h2 {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.profile-support-heading h2 svg {
+  color: #8c76cf;
+  flex-shrink: 0;
+}
+.profile-support .profile-form-actions {
+  margin-top: 18px;
 }
 .profile-form label small {
   display: block;

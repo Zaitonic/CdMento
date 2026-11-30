@@ -21,7 +21,8 @@ import {
 import { useSession } from "../../lib/Session";
 import "./admin.css";
 
-export type AdminTab = "dashboard" | "access" | "activity" | "feedback" | "errors" | "system";
+export type AdminTab =
+  "dashboard" | "access" | "activity" | "feedback" | "errors" | "system";
 export type AdminSection = AdminTab | "users";
 
 interface AdminLayoutProps {
@@ -33,7 +34,11 @@ interface AdminLayoutProps {
   children: ReactNode;
 }
 
-const navItems: Array<{ id: AdminSection; label: string; icon: typeof Shield }> = [
+const navItems: Array<{
+  id: AdminSection;
+  label: string;
+  icon: typeof Shield;
+}> = [
   { id: "dashboard", label: "Dashboard", icon: Shield },
   { id: "users", label: "Users / Accounts", icon: Users },
   { id: "access", label: "Access Logs", icon: Users },
@@ -101,7 +106,9 @@ export default function AdminLayout({
         />
       )}
 
-      <aside className={`admin-sidebar${collapsed ? " collapsed" : ""}${drawerOpen ? " is-open" : ""}`}>
+      <aside
+        className={`admin-sidebar${collapsed ? " collapsed" : ""}${drawerOpen ? " is-open" : ""}`}
+      >
         <div className="admin-sidebar-header">
           <div className="admin-brand">
             <Shield size={20} aria-hidden="true" />
@@ -115,7 +122,11 @@ export default function AdminLayout({
             aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
             title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
           >
-            {collapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+            {collapsed ? (
+              <PanelLeftOpen size={18} />
+            ) : (
+              <PanelLeftClose size={18} />
+            )}
           </button>
           <button
             type="button"
@@ -127,7 +138,11 @@ export default function AdminLayout({
           </button>
         </div>
 
-        <nav id="admin-navigation" className="admin-nav" aria-label="Admin navigation">
+        <nav
+          id="admin-navigation"
+          className="admin-nav"
+          aria-label="Admin navigation"
+        >
           {navItems.map(({ id, label, icon: Icon }) => (
             <button
               key={id}
@@ -144,11 +159,19 @@ export default function AdminLayout({
         </nav>
 
         <div className="admin-sidebar-footer">
-          <button type="button" className="admin-nav-item" onClick={() => navigate("/workspace")}>
+          <button
+            type="button"
+            className="admin-nav-item"
+            onClick={() => navigate("/workspace")}
+          >
             <ArrowLeft size={16} aria-hidden="true" />
             <span>Workspace</span>
           </button>
-          <button type="button" className="admin-nav-item admin-logout" onClick={logout}>
+          <button
+            type="button"
+            className="admin-nav-item admin-logout"
+            onClick={logout}
+          >
             <LogOut size={16} aria-hidden="true" />
             <span>Logout</span>
           </button>
@@ -168,10 +191,12 @@ export default function AdminLayout({
             >
               <Menu size={21} />
             </button>
-            <div className="admin-mobile-brand" aria-label="CdMento Admin">
-              <Shield size={18} aria-hidden="true" />
-              <span>CdMento</span>
-              <span className="badge">Admin</span>
+            <div className="admin-mobile-brand" aria-label={`Admin, ${title}`}>
+              <span>Admin</span>
+              <ChevronRight size={14} aria-hidden="true" />
+              <span className="admin-mobile-section" title={title}>
+                {title}
+              </span>
             </div>
             <span className="admin-breadcrumb">
               Admin <ChevronRight size={14} aria-hidden="true" /> <b>{title}</b>
@@ -187,7 +212,11 @@ export default function AdminLayout({
               aria-label="Refresh admin data"
               disabled={refreshing}
             >
-              <RefreshCw size={15} className={refreshing ? "animate-spin" : ""} aria-hidden="true" />
+              <RefreshCw
+                size={15}
+                className={refreshing ? "animate-spin" : ""}
+                aria-hidden="true"
+              />
               <span>Refresh</span>
             </button>
             <div className="admin-user-menu">
@@ -198,15 +227,30 @@ export default function AdminLayout({
                 aria-label="Open administrator account menu"
                 aria-expanded={userDropdown}
               >
-                <span className="admin-avatar" aria-hidden="true">A</span>
-                <span className="admin-user-name">{account?.display_name || "Admin"}</span>
-                <ChevronRight size={12} className="admin-user-chevron" aria-hidden="true" />
+                <span className="admin-avatar" aria-hidden="true">
+                  A
+                </span>
+                <span className="admin-user-name">
+                  {account?.display_name || "Admin"}
+                </span>
+                <ChevronRight
+                  size={12}
+                  className="admin-user-chevron"
+                  aria-hidden="true"
+                />
               </button>
               {userDropdown && (
                 <div className="admin-user-dropdown">
                   <div className="admin-user-details">
-                    <p className="font-bold">{account?.display_name || "Admin"}</p>
-                    <p className="admin-user-email" title={account?.email || ""}>{account?.email}</p>
+                    <p className="font-bold">
+                      {account?.display_name || "Admin"}
+                    </p>
+                    <p
+                      className="admin-user-email"
+                      title={account?.email || ""}
+                    >
+                      {account?.email}
+                    </p>
                     <span className="admin-role-badge">Role: Admin</span>
                   </div>
                   <button type="button" onClick={() => navigate("/workspace")}>
@@ -215,7 +259,11 @@ export default function AdminLayout({
                   <button type="button" onClick={() => navigate("/profile")}>
                     <SlidersHorizontal size={14} /> Profile Settings
                   </button>
-                  <button type="button" className="admin-dropdown-logout" onClick={logout}>
+                  <button
+                    type="button"
+                    className="admin-dropdown-logout"
+                    onClick={logout}
+                  >
                     <LogOut size={14} /> Sign out
                   </button>
                 </div>

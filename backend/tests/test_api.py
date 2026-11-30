@@ -10,7 +10,7 @@ from backend.repository import Repository
 from backend.storage import FileStorage
 from backend.services import Services
 from backend.ai import AIService
-from backend.main import create_app, user
+from backend.main import check_admin, create_app, user
 from backend.documents import extract
 
 
@@ -127,6 +127,31 @@ def test_new_workspace_empty_and_notebook_persists(env):
     reopened = Repository(services.settings.data_dir)
     assert reopened.get("alice", "notebooks", n["id"])["name"] == "Biology"
     assert client.post("/api/v1/notebooks", json={"name": "   "}).status_code == 422
+
+
+def test_feedback_report_appears_in_admin_list_and_open_ticket_kpi(env):
+    client, _, app = env
+    app.dependency_overrides[check_admin] = lambda: "admin"
+    before = client.get("/api/v1/admin/dashboard/kpis").json()["open_tickets"]
+
+    response = client.post(
+        "/api/v1/feedback",
+        json={
+            "category": "Bug report",
+            "subject": "Mobile menu overlaps content",
+            "message": "The menu covers the submit button on a phone.",
+        },
+    )
+
+    assert response.status_code == 201
+    ticket_id = response.json()["id"]
+    tickets = client.get("/api/v1/admin/feedback_support").json()["items"]
+    created = next(ticket for ticket in tickets if ticket["id"] == ticket_id)
+    assert created["subject"] == "Mobile menu overlaps content"
+    assert created["category"] == "Bug report"
+    assert created["status"] == "open"
+    after = client.get("/api/v1/admin/dashboard/kpis").json()["open_tickets"]
+    assert after == before + 1
 
 
 def test_serverless_poll_resumes_queued_job_and_preserves_ownership(env, monkeypatch):
