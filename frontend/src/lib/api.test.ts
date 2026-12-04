@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AI_JOB_POLL_TIMEOUT_MS, AI_REQUEST_TIMEOUT_MS, searchBrief, waitForJob } from "./api";
+import { AI_JOB_POLL_TIMEOUT_MS, AI_REQUEST_TIMEOUT_MS, api, searchBrief, waitForJob } from "./api";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -53,6 +53,17 @@ describe("AI request timeout policy", () => {
   it("leaves room for Vercel to finish long AI generations and job polls", () => {
     expect(AI_REQUEST_TIMEOUT_MS).toBeGreaterThanOrEqual(65_000);
     expect(AI_JOB_POLL_TIMEOUT_MS).toBeGreaterThanOrEqual(65_000);
+  });
+});
+
+describe("non-JSON API failures", () => {
+  it.each([502, 503, 504])("shows a retryable message for an HTML %s response", async (status) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("Gateway error", { status })));
+
+    await expect(api("/notebooks/example/generations", {}, 1000)).rejects.toMatchObject({
+      message: "The AI service timed out or is temporarily unreachable. Please retry.",
+      status,
+    });
   });
 });
 

@@ -60,10 +60,13 @@ export async function api<T = any>(
   try {
     data = await response.json();
   } catch {
-    throw new ApiError(
-      "Cannot reach the Python API. Start npm run dev:all.",
-      response.status,
-    );
+    const message = [502, 503, 504].includes(response.status)
+      ? "The AI service timed out or is temporarily unreachable. Please retry."
+      : typeof window !== "undefined" &&
+          ["localhost", "127.0.0.1", "::1"].includes(window.location.hostname)
+        ? "Cannot reach the Python API. Start npm run dev:all."
+        : "The service returned an unreadable response. Please retry.";
+    throw new ApiError(message, response.status);
   }
   if (!response.ok)
     throw new ApiError(

@@ -463,7 +463,9 @@ class AIService:
         ai = result.pop("_ai", None)
         return {"brief": result, "support": brief_support(result), "_ai": ai}
 
-    def reviewer(self, request, sources, checkpoint=None, save_checkpoint=None):
+    def reviewer(
+        self, request, sources, checkpoint=None, save_checkpoint=None, max_batches=None
+    ):
         pages = request.get("pages")
         units = source_units(sources, pages)
         if not units:
@@ -485,7 +487,8 @@ class AIService:
         if current:
             batches.append(current)
         results = list(checkpoint or [])
-        for index in range(len(results), len(batches)):
+        stop_at = len(batches) if max_batches is None else min(len(batches), len(results) + max_batches)
+        for index in range(len(results), stop_at):
             batch = batches[index]
             result = self.gateway.complete(
                 ReviewerBatch,
@@ -508,10 +511,13 @@ class AIService:
                     "Do not invent extra examples, code, or document limitations. "
                     + json.dumps(batch, ensure_ascii=False)
                 ),
+                max_tokens=1200,
             )
             results.append(result)
             if save_checkpoint:
                 save_checkpoint(results)
+        if len(results) < len(batches):
+            return {"_partial": True}
         warnings = [
             "AI-generated study aid. Verify explanations against the original; checked quotes do not guarantee that every interpretation is correct."
         ]
@@ -547,9 +553,13 @@ class AIService:
             },
         }
 
-    def generate(self, request, sources):
+    def generate(
+        self, request, sources, checkpoint=None, save_checkpoint=None, max_batches=None
+    ):
         if request["kind"] == "guide":
-            return self.reviewer(request, sources)
+            return self.reviewer(
+                request, sources, checkpoint, save_checkpoint, max_batches
+            )
         units = source_units(sources, request.get("pages"))
         terms = set(re.findall(r"\w+", request.get("topic", "").lower()))
         units.sort(
@@ -586,15 +596,22 @@ class AIService:
             "quiz": "questions",
             "mindmap": "nodes",
         }[request["kind"]]
-        combined = {collection_key: []}
+        combined = dict(checkpoint or {collection_key: []})
+        combined.setdefault(collection_key, [])
         if request["kind"] == "mindmap":
-            combined["edges"] = []
-        seen = set()
-        for _ in range(3):
+            combined.setdefault("edges", [])
+        seen = {
+            item.get("label", "").strip().casefold()
+            if request["kind"] == "mindmap"
+            else item.get("question", "").strip().casefold()
+            for item in combined[collection_key]
+        }
+        completed_batches = int(combined.get("_batch_count", 0))
+        batch_limit = max_batches if max_batches is not None else 8
+        calls = 0
+        while len(combined[collection_key]) < target and completed_batches < 8 and calls < batch_limit:
             remaining = target - len(combined[collection_key])
-            if remaining <= 0:
-                break
-            batch_target = min(10, remaining)
+            batch_target = min(6, remaining)
             excluded = ", ".join(sorted(seen)) or "none"
 
             def validate_batch(result):
@@ -620,8 +637,10 @@ class AIService:
                     f"{evidence_text(units)}"
                 ),
                 validate_batch,
-                max_tokens=min(8192, 1200 + batch_target * 220),
+                max_tokens=min(1600, 700 + batch_target * 150),
             )
+            calls += 1
+            completed_batches += 1
             if request["kind"] == "mindmap":
                 remapped = {}
                 used_ids = {node["id"] for node in combined["nodes"]}
@@ -651,6 +670,12 @@ class AIService:
                     if identity and identity not in seen:
                         seen.add(identity)
                         combined[collection_key].append(item)
+            combined["_batch_count"] = completed_batches
+            combined["_ai"] = result["_ai"]
+            if save_checkpoint:
+                save_checkpoint(combined)
+        if len(combined[collection_key]) < target and completed_batches < 8:
+            return {"_partial": True}
         if len(combined[collection_key]) != target:
             raise ValueError(
                 f"The selected material could only support {len(combined[collection_key])} distinct items. Try a smaller item count or select more source material."
@@ -665,5 +690,5 @@ class AIService:
                     seen_edges.add(key)
                     edges.append(edge)
             combined["edges"] = edges
-        combined["_ai"] = result["_ai"]
+        combined.pop("_batch_count", None)
         return combined

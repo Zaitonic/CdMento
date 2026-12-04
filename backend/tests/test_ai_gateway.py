@@ -235,9 +235,11 @@ def test_all_exhausted_providers_return_retry_without_secrets(tmp_path):
 
 def test_reviewer_processes_last_section_without_citation_output(tmp_path):
     seen = []
+    max_tokens = []
 
     def handler(request):
         payload = json.loads(request.content)
+        max_tokens.append(payload["max_tokens"])
         prompt = (
             payload["contents"][0]["parts"][0]["text"]
             if "contents" in payload
@@ -270,8 +272,24 @@ def test_reviewer_processes_last_section_without_citation_output(tmp_path):
             ],
         }
     ]
-    review = ai.reviewer({"style": "detailed", "pages": None}, sources)
+    checkpoints = []
+    first = ai.reviewer(
+        {"style": "detailed", "pages": None},
+        sources,
+        save_checkpoint=lambda value: checkpoints.append(value),
+        max_batches=1,
+    )
+    assert first == {"_partial": True}
+    assert len(checkpoints[-1]) == 1
+    review = ai.reviewer(
+        {"style": "detailed", "pages": None},
+        sources,
+        checkpoint=checkpoints[-1],
+        save_checkpoint=lambda value: checkpoints.append(value),
+        max_batches=1,
+    )
     assert any("End of the chapter." in p for p in seen)
+    assert max_tokens == [1200, 1200]
     assert review["coverage"]["parts"] == 2
     assert any("pages 3" in w for w in review["warnings"])
     assert len(review["sections"]) == 2
@@ -284,7 +302,7 @@ def test_generation_tops_up_to_exact_requested_count(tmp_path):
         prompt = json.loads(request.content)["messages"][1]["content"]
         batch = len(calls)
         calls.append(json.loads(request.content)["max_tokens"])
-        target = 2 if "exactly 2" in prompt else 10
+        target = int(prompt.split("Create exactly ", 1)[1].split(" new", 1)[0])
         return result(
             request,
             {
@@ -306,7 +324,52 @@ def test_generation_tops_up_to_exact_requested_count(tmp_path):
         [{"id": "s", "name": "lesson.txt", "text": "Concepts are useful. " * 20}],
     )
     assert len(cards["cards"]) == 12
-    assert len(calls) == 2 and calls[0] > 2400 and calls[1] >= 1200
+    assert len(calls) == 2 and calls == [1600, 1600]
+
+
+def test_vercel_generation_advances_one_ai_batch_per_job_poll(tmp_path, monkeypatch):
+    calls = []
+    source_id = ""
+
+    def handler(request):
+        calls.append(request)
+        batch = len(calls) - 1
+        return result(
+            request,
+            {
+                "cards": [
+                    {
+                        "question": f"What is concept {batch * 6 + index}?",
+                        "answer": "A supported concept.",
+                        "source_ids": [source_id],
+                        "concept": f"Concept {batch * 6 + index}",
+                    }
+                    for index in range(6)
+                ]
+            },
+        )
+
+    client, service = api_environment(tmp_path, handler)
+    monkeypatch.setenv("VERCEL", "1")
+    with client:
+        book, source_id = add_source(client, service)
+        generated = client.post(
+            f"/api/v1/notebooks/{book['id']}/generations",
+            json={"kind": "flashcards", "count": 12, "topic": "concepts"},
+        )
+        assert generated.status_code == 202
+        assert calls == []
+
+        first = client.get(f"/api/v1/jobs/{generated.json()['job_id']}").json()
+        assert first["status"] == "queued"
+        assert first["progress"] == 1
+        assert len(calls) == 1
+
+        second = client.get(f"/api/v1/jobs/{generated.json()['job_id']}").json()
+        assert second["status"] == "completed"
+        assert len(calls) == 2
+        artifacts = service.repo.list("local-workspace", "artifacts")
+        assert len(artifacts[0]["cards"]) == 12
 
 
 def api_environment(tmp_path, handler):

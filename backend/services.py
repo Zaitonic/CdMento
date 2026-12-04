@@ -41,9 +41,6 @@ class Services:
             from .tasks import celery_app
 
             celery_app.send_task("cdmento.run_job", args=[owner, job["id"]])
-        elif os.getenv("VERCEL") == "1":
-            self.run_job(owner, job["id"])
-            return self.repo.get(owner, "jobs", job["id"])
         return job
 
     def start(self):
@@ -103,7 +100,14 @@ class Services:
             elif job["kind"] == "delete_notebook":
                 self.cleanup(owner, job["notebook"])
             else:
-                self.generate(owner, job)
+                if self.generate(owner, job):
+                    self.repo.put(
+                        owner,
+                        "jobs",
+                        {**job, "status": "queued", "lease_until": 0},
+                        expected=job["revision"],
+                    )
+                    return
             self.repo.put(
                 owner,
                 "jobs",
@@ -246,25 +250,41 @@ class Services:
         ai = self.ai_for(owner)
 
         def checkpoint(results):
+            progress = results.get("_batch_count", 0) if isinstance(results, dict) else len(results)
             updated = self.repo.put(
                 owner,
                 "jobs",
                 {
                     **job,
                     "checkpoint": results,
-                    "progress": len(results),
+                    "progress": progress,
                     "lease_until": time.time() + 600,
                 },
                 expected=job["revision"],
             )
             job.update(updated)
 
+        vercel_step = os.getenv("VERCEL") == "1"
         if job["request"]["kind"] == "guide" and hasattr(ai, "reviewer"):
-            result = ai.reviewer(
-                job["request"], sources, job.get("checkpoint"), checkpoint
-            )
+            if vercel_step:
+                result = ai.reviewer(
+                    job["request"], sources, job.get("checkpoint"), checkpoint,
+                    max_batches=1,
+                )
+            else:
+                result = ai.reviewer(
+                    job["request"], sources, job.get("checkpoint"), checkpoint
+                )
         else:
-            result = ai.generate(job["request"], sources)
+            if vercel_step:
+                result = ai.generate(
+                    job["request"], sources, job.get("checkpoint"), checkpoint,
+                    max_batches=1,
+                )
+            else:
+                result = ai.generate(job["request"], sources)
+        if result.get("_partial"):
+            return True
         parent = self.repo.get(owner, "notebooks", job["notebook"])
         if not parent or parent.get("deleting"):
             return
@@ -300,6 +320,7 @@ class Services:
                 for question in artifact["questions"]
             ]
         self.repo.put(owner, "artifacts", artifact)
+        return False
 
     def delete_source(self, owner, source):
         if source.get("storage_key"):
