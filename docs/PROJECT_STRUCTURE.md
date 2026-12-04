@@ -1,43 +1,50 @@
 # Project structure
 
-Run `npm run dev:all` from the project root. The React dev server remains at `http://127.0.0.1:5173`, and the Python API remains at `http://127.0.0.1:8000`.
+Run the frontend and backend together from the repository root with `npm run dev:all`. Vite serves the frontend; the Python API runs on port 8000. The deployed application uses separate Vercel web and API services defined in `vercel.json`.
 
-## Root folders
+## Root directories
 
-| Folder | Contents |
-| --- | --- |
-| `frontend/` | React source, public assets, entry HTML, and frontend tool configuration. |
-| `backend/` | Python source, provider adapters, tests, and private runtime data. |
-| `firebase/` | Firestore/Storage security rules; their deny-client-access behavior is unchanged. |
-| `scripts/` | Cross-platform Python/API launch helpers. |
-| `docs/` | Active setup guides and this file. Older design plans live in `plans/`; historical implementation notes in `history/`; sample material in `examples/`. |
-| `artifacts/` | Existing screenshots and previews, retained at their shared paths. |
-| `build/web/` | Generated production frontend output. |
-| `.cache/` | Generated tool caches. Unused empty folders were retained under `empty-folders/` rather than deleted. |
-| `.venv/`, `node_modules/` | Installed dependencies. These remain at their existing paths. |
+| Path        | Purpose                                                                                         |
+| ----------- | ----------------------------------------------------------------------------------------------- |
+| `frontend/` | React application, feature pages, styles, PWA assets, and frontend tests.                       |
+| `backend/`  | FastAPI application, schemas, AI gateway, repositories, document processing, and backend tests. |
+| `firebase/` | Firestore and Firebase Storage security rules.                                                  |
+| `docs/`     | Setup guides, project documentation, plans, history, examples, and third-party license notices. |
+| `scripts/`  | Local development and Vercel install/run helpers.                                               |
+| `postman/`  | Postman API collection and local environment template.                                          |
 
-`package.json`, `package-lock.json`, `.env`, `.env.example`, `.gitignore`, `pyproject.toml`, and `README.md` stay at the root. Vite loads the root `.env` while serving the frontend directory. Private variables are not exposed to React; only explicitly `VITE_`-prefixed configuration is public. Python continues to load the same `.env` and `backend/data/`.
+Root configuration includes `package.json`, `package-lock.json`, `pyproject.toml`, `.python-version`, `requirements.txt`, `.env.example`, `.gitignore`, `Dockerfile`, and `vercel.json`. Generated build output, local databases/uploads, caches, virtual environments, dependency folders, and local environment files are ignored by Git.
 
 ## Frontend features
 
-The frontend is organized by feature under `frontend/src/features/`:
+Feature implementations live under `frontend/src/features/`:
 
-- `home/` — dashboard, real workspace totals, study shortcuts.
-- `notebooks/` — reusable notebook library, grid/list views.
-- `sources/` — source library, PDF reader, extracted text, paste-text form, reviewer preparation.
-- `notes/` — Tiptap editor, note shelf, document outline.
-- `flashcards/` — draft acceptance, practice, scheduled review.
-- `quizzes/` — practice/exam sessions, question navigation, results.
-- `mindmaps/` — React Flow canvas, minimap, saved nodes/edges.
-- `focus/` — persistent timer and task checklist.
-- `assistant/` — source-grounded conversation and reference layout.
-- `study/` — shared artifact loading, source evidence, and study headings.
-- `workspace.css` — feature-specific layouts, theme tokens, responsive rules.
+- `home/` — workspace landing page and study shortcuts.
+- `notebooks/` — notebook library and notebook actions.
+- `sources/` — source management, upload/paste, reading, extraction status, and Reviewer Studio.
+- `notes/` — TipTap editor, note list, and heading outline.
+- `assistant/` — source-grounded chat, conversation history, and reference desk.
+- `flashcards/`, `quizzes/`, and `mindmaps/` — generated and manually edited study materials and practice.
+- `focus/` — focus sessions and tasks.
+- `mentosearch/` — scholarly search, year filters, citations, and topic briefs.
+- `profile/` and `admin/` — profile/support and administration screens.
+- `study/` — shared AI artifact, evidence, and feature helpers.
+- `cloud/` — workspace data/export panel.
 
-`frontend/src/App.tsx` owns the signed-in shell: navigation, account menu, notebook dialogs, global upload shortcut, and routes. `frontend/src/Root.tsx` owns public/protected routing. `frontend/src/Session.tsx`, `frontend/src/store.ts`, and `frontend/src/api.ts` keep authentication, workspace state, and API transport shared rather than duplicating them per tool. The old StudyPages/LearningTools/FocusPage paths are small compatibility re-exports.
+`frontend/src/Root.tsx` handles public and protected app routing. `frontend/src/App.tsx` owns the signed-in workspace shell and feature routes. Shared session, API, paths, and workspace state helpers live in `frontend/src/lib/`.
 
-`backend/` contains Python API routes (`main.py`), validated requests (`schemas.py`), persistence (`repository.py`), private originals (`storage.py`), document extraction (`documents.py`), background jobs (`services.py`), authentication, and tests. Runtime SQLite/uploads remain in ignored `backend/data/`; they are not source files.
+## Backend and persistence
 
-Sources use the existing upload/ingestion pipeline for PDF, DOCX, TXT, and pasted text (saved as a TXT source). Original files are served only through an owner-scoped, authenticated endpoint. PDF page labels and unreadable-page warnings come from local extraction. `backend/ocr.py` renders and recognizes scanned pages locally with bundled RapidOCR models. PDF originals use chunked streaming so the development proxy transfers complete files.
+- `backend/main.py` defines the FastAPI routes, authentication dependencies, ownership checks, and admin APIs.
+- `backend/schemas.py` defines validated request and response models.
+- `backend/ai.py` assembles grounded AI requests and validates generated artifacts.
+- `backend/providers/gateway.py` routes requests through configured providers, applies provider order, timeouts, cooldowns, and safe error handling.
+- `backend/repository.py` implements the generic SQLite and Firestore record stores.
+- `backend/services.py`, `backend/documents.py`, and `backend/ocr.py` manage ingestion jobs, text extraction, and local OCR.
+- `backend/storage.py` handles local or configured cloud storage for original files.
 
-`frontend/src/features/ai/` owns the reusable provider-status display. `backend/providers/gateway.py` implements server-side automatic provider routing, free-model restrictions, persisted quotas/cooldowns and safe error handling. `backend/ai.py` owns local retrieval, validated source quotes, and reviewer assembly. Background jobs retain reviewer checkpoints and queued conversations. See [AI setup](AI_SETUP.md) for key configuration, privacy, quota boundaries and remaining live verification.
+Local SQLite mode uses one `records` table with owner, record kind, ID, and JSON body columns. Firestore mode stores records in per-owner kind subcollections; large record payloads can use `record_payloads` and its `parts` subcollection. These are generic records rather than separate SQL tables for each feature. See the root README for the diagrams and security boundaries.
+
+## Local configuration
+
+Copy `.env.example` to `.env` for local configuration and keep `.env` untracked. Only public client configuration belongs in `VITE_` variables. AI-provider credentials, Firebase service credentials, and email credentials must remain server-side. See [AI setup](AI_SETUP.md), [Google authentication](GOOGLE_AUTH.md), and the root [README](../README.md).

@@ -1,10 +1,10 @@
-# Free AI setup for CdMento
+# AI setup for CdMento
 
-CdMento can route through **Groq, OpenRouter, Cloudflare Workers AI, FreeLLMAPI, Google AI Studio (Gemini), Cerebras, NVIDIA NIM, and any number of additional OpenAI-compatible endpoints**. Providers are chosen in configured order and fall through when one reaches its quota or has a temporary failure. Uploading/extracting/reading documents stays local to the backend and does not call a provider.
+When configured with a valid key and free model, **Numes AI is the primary provider**. The gateway then uses configured fallbacks in order: by default, **Cloudflare Workers AI, FreeLLMAPI, Groq, and OpenRouter**. Google AI Studio (Gemini), Cerebras, NVIDIA NIM, and additional OpenAI-compatible endpoints are optional providers. Providers are enabled only by server-side configuration. Uploading, extracting, and reading documents does not itself call an AI provider; selected extracted passages are sent when a user requests an AI feature.
 
 ## Configure your own keys
 
-1. Create keys in your own accounts: [Groq Console](https://console.groq.com/keys), [OpenRouter](https://openrouter.ai/settings/keys), or [Cloudflare Workers AI](https://developers.cloudflare.com/workers-ai/).
+1. Create keys in your own accounts for the providers you plan to use: Numes AI, [Groq Console](https://console.groq.com/keys), [OpenRouter](https://openrouter.ai/settings/keys), or [Cloudflare Workers AI](https://developers.cloudflare.com/workers-ai/).
 2. Keep Groq on its **Free Plan** and Cloudflare on **Workers Free**. Review current eligibility, model pricing and quotas in those accounts.
 3. Copy `.env.example` to `.env` if it does not exist. Enter keys only into the server file:
 
@@ -20,7 +20,7 @@ AI_DAILY_REQUESTS=100
 AI_MAX_OUTPUT_TOKENS=2400
 ```
 
-Use only the providers you want: blank keys are skipped. `AI_FREE_TIER_CONFIRMED=true` is the administrator's confirmation that direct-provider credentials belong to unbilled/free-plan accounts. The app cannot independently inspect provider billing status, and an allowlisted model can still incur costs if you attach a paid account. Leave this flag false until you have checked account billing. The model allowlists are deliberately narrow; review published pricing before changing them. `OPENAI_API_KEY` is ignored by the new gateway.
+Use only the providers you want: blank keys are skipped. Numes is prioritized automatically when configured with its required HTTPS endpoint and a model ID marked `:free`. `AI_FREE_TIER_CONFIRMED=true` is the administrator's confirmation that direct-provider credentials belong to unbilled/free-plan accounts. The app cannot independently inspect provider billing status, and an allowlisted model can still incur costs if you attach a paid account. Leave this flag false until you have checked account billing. The model allowlists are deliberately narrow; review published pricing before changing them.
 
 4. Restart `npm run dev:all` (or the API and any Celery workers). Sign in, add a readable source, and create a reviewer or ask a question. CdMento selects the first available provider and switches automatically when quota runs out.
 5. Never put keys in React, a `VITE_` variable, browser storage, screenshots, or chat messages. `.env` is ignored by source control. Set `AI_ENABLED=false` to turn off new provider calls.
@@ -30,11 +30,11 @@ Use only the providers you want: blank keys are skipped. `AI_FREE_TIER_CONFIRMED
 The built-in Gemini, Cerebras, and NVIDIA presets activate only when their server-side key is set. You can add unlimited compatible providers (including Cohere, Hugging Face, SambaNova, GitHub Models, or a hosted FreeLLMAPI) with one JSON array:
 
 ```dotenv
-AI_PROVIDER_ORDER=groq,gemini,backup-provider
+AI_PROVIDER_ORDER=numes,cloudflare,freellmapi,groq,openrouter
 EXTRA_AI_PROVIDERS_JSON=[{"name":"backup-provider","base_url":"https://example.com/v1","api_key":"server-only-key","model":"my-model","enabled":true,"timeout_seconds":30,"extra_headers":{"X-Provider":"cdmento"}}]
 ```
 
-URLs must use `https://` outside local development. In local mode only, `http://localhost/...` and `http://127.0.0.1/...` are allowed for local routers. Invalid entries are logged by name/index and skipped. Keys are never returned by the status endpoint or sent to the frontend. `AI_PROVIDER_ORDER` prioritizes named providers; all other enabled providers are appended automatically.
+URLs must use `https://` outside local development. In local mode only, `http://localhost/...` and `http://127.0.0.1/...` are allowed for local routers. Invalid entries are logged by name/index and skipped. Keys are never returned by the status endpoint or sent to the frontend. Numes remains first when configured; `AI_PROVIDER_ORDER` prioritizes the other named providers, and all other enabled providers are appended automatically.
 
 The gateway caps failover attempts and total request time. Timeouts/network errors and 429/5xx responses use a short cooldown; authentication, payment, and permission failures use a longer cooldown. Upstream response bodies are not exposed to clients.
 
@@ -44,7 +44,7 @@ The gateway caps failover attempts and total request time. Timeouts/network erro
 
 Cloudflare supports the same grounded chat, reviewer, flashcard, quiz, and map generation through its OpenAI-compatible API. Configure `CLOUDFLARE_API_TOKEN` and the 32-character `CLOUDFLARE_ACCOUNT_ID` on the server. Use a token scoped to Workers AI for that account, rather than a global API key. The allowlisted model is `@cf/meta/llama-3.3-70b-instruct-fp8-fast`. Confirm that the account uses **Workers Free**, without prepaid/unified AI Gateway billing, before setting `CLOUDFLARE_FREE_TIER_CONFIRMED=true`. The existing `AI_FREE_TIER_CONFIRMED` check also applies. Credentials are optional and blank by default.
 
-Cloudflare is tried after the existing providers. It uses the same context, citation validation, request caps, and retry jobs. Its 10,000-neuron daily provider allowance is separate from CdMento's request counter; only Cloudflare can enforce the actual neuron quota. Workers Free rejects requests past its free allocation. Upgrading the account to a paid plan can enable overage charges; disable this connector and clear its confirmation flag before any billing change. No Worker deployment, paid model, unified billing, or local model download is needed.
+Cloudflare is the first default fallback after Numes when both are configured. It uses the same context, citation validation, request caps, and retry jobs. Its provider allowance is separate from CdMento's request counter; only Cloudflare can enforce its actual quota. Workers Free rejects requests past its free allocation. Upgrading the account to a paid plan can enable overage charges; disable this connector and clear its confirmation flag before any billing change. No Worker deployment, paid model, unified billing, or local model download is needed.
 
 References: [Workers AI pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/), [OpenAI-compatible endpoint](https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/), [data usage](https://developers.cloudflare.com/workers-ai/platform/data-usage/).
 
@@ -75,7 +75,6 @@ Automated tests use HTTPX mock transports: no live keys, paid calls, or student-
 
 Live output quality, real account quotas, and account billing eligibility still require verification after you supply your own keys. Redis/Celery deployment needs its own live verification; local SQLite worker mode is used during development.
 
-
 ## FreeLLMAPI
 
 FreeLLMAPI is an optional OpenAI-compatible provider. Install and run it separately using its
@@ -92,10 +91,10 @@ FREELLMAPI_API_KEY=freellmapi-your-unified-key
 FREELLMAPI_BASE_URL=http://127.0.0.1:3001/v1
 FREELLMAPI_MODEL=ministral-8b-latest
 FREELLMAPI_FREE_TIER_CONFIRMED=true
-AI_PROVIDER_ORDER=cloudflare,freellmapi,groq,openrouter
+AI_PROVIDER_ORDER=numes,cloudflare,freellmapi,groq,openrouter
 ```
 
-The provider order is a priority list; other configured providers are appended automatically.
+Numes is kept first when configured; the remaining provider names form a priority list and other configured providers are appended automatically.
 Restart the backend after changing environment values. Before choosing the model, check the proxy's
 actual catalog with `GET /v1/models` and use an ID returned by that server. CdMento checks this list
 when available; if the endpoint is unsupported, model validation is deferred to the completion
