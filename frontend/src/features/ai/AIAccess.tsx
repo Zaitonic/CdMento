@@ -5,7 +5,7 @@ import { Loader2, RefreshCw, WifiOff } from "lucide-react";
 
 export type AIStatus = {
   configured: boolean;
-  state?: "ready" | "cooling_down" | "disabled" | "unconfigured";
+  state?: "ready" | "cooling_down" | "unavailable" | "disabled" | "unconfigured";
   automatic?: boolean;
   free_only: boolean;
   message: string;
@@ -118,6 +118,16 @@ export function AIAccess({ ai }: { ai: AIAccessState }) {
       <p className="ai-status-note" role="status">
         Free-tier AI has used its current quota. Your work is saved and requests
         continue automatically when a provider becomes available.{" "}
+        <button className="text-button" onClick={ai.refresh}>
+          <RefreshCw size={12} /> Check again
+        </button>
+      </p>
+    );
+  if (ai.status.state === "unavailable")
+    return (
+      <p className="ai-status-note field-error" role="status">
+        AI providers could not complete the request. Your work is saved and
+        retries continue automatically when a provider recovers.{" "}
         <button className="text-button" onClick={ai.refresh}>
           <RefreshCw size={12} /> Check again
         </button>

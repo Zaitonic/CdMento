@@ -101,6 +101,47 @@ def test_free_numes_model_does_not_require_global_provider_confirmation(tmp_path
     assert status["primary_provider"] == "numes"
 
 
+@pytest.mark.parametrize(
+    ("response", "expected_state"),
+    [(401, "unavailable"), (429, "cooling_down")],
+)
+def test_ai_status_distinguishes_auth_failure_from_quota_cooldown(
+    tmp_path, response, expected_state
+):
+    gateway = Gateway(
+        settings(tmp_path),
+        Repository(tmp_path),
+        httpx.MockTransport(lambda request: httpx.Response(response)),
+    )
+    with pytest.raises(AIUnavailable):
+        gateway.complete(GroundedAnswer, "JSON", "question")
+
+    status = gateway.status()
+    assert status["state"] == expected_state
+    if response == 401:
+        assert "quota" not in status["message"].lower()
+
+
+def test_structured_schema_logs_field_paths_without_response_content(tmp_path, caplog):
+    gateway = Gateway(
+        settings(tmp_path),
+        Repository(tmp_path),
+        httpx.MockTransport(
+            lambda request: stream_response(
+                json.dumps({"questions": [{"question": "Where is DNA stored?"}]})
+            )
+        ),
+    )
+
+    with pytest.raises(AIUnavailable):
+        gateway.complete(QuizBatch, "JSON", "quiz prompt")
+
+    assert "stage=schema validation" in caplog.text
+    assert "reason=schema_validation" in caplog.text
+    assert "questions.options" in caplog.text
+    assert "numes-test-secret" not in caplog.text
+
+
 @pytest.mark.parametrize("failure", ["429", "503", "timeout", "invalid_json"])
 def test_numes_provider_failures_fall_back_to_groq(tmp_path, failure, caplog):
     calls = []

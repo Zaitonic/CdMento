@@ -93,6 +93,18 @@ it("explains quota cooldown and rechecks automatically", async () => {
   await user.click(screen.getByRole("button", { name: /Check again/ }));
   expect(api).toHaveBeenCalledTimes(2);
 });
+it("does not call provider validation/auth failures quota exhaustion", async () => {
+  vi.mocked(api).mockResolvedValue({
+    ...status,
+    state: "unavailable",
+    message: "AI providers could not complete the request.",
+  });
+  render(<Probe />);
+  expect(
+    await screen.findByText(/AI providers could not complete the request/),
+  ).toBeTruthy();
+  expect(screen.queryByText(/used its current quota/)).toBeNull();
+});
 it("surfaces a connection error with a retry action", async () => {
   vi.mocked(api).mockRejectedValue(new Error("Cannot reach the Python API."));
   render(<Probe />);

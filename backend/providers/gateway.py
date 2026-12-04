@@ -625,6 +625,8 @@ class Gateway:
                     "retry_at": value.get("retry_at"),
                     "disabled": bool(value.get("disabled") and value.get("retry_at", 0) > self.clock()),
                     "health": value.get("health", "unknown"),
+                    "failure_reason": value.get("failure_reason"),
+                    "last_status": value.get("last_status"),
                     "failure_count": value.get("failure_count", 0),
                     "last_latency_ms": value.get("last_latency_ms"),
                 }
@@ -661,9 +663,19 @@ class Gateway:
             elif all(p["disabled"] for p in providers):
                 state = "disabled"
                 message = "The configured AI providers need attention. Check the server keys and provider access."
-            else:
+            elif all(
+                p["requests_used"] >= p["daily_cap"]
+                or (
+                    (p["retry_at"] or 0) > now
+                    and (p.get("failure_reason") == "quota" or p.get("last_status") == 429)
+                )
+                for p in providers
+            ):
                 state = "cooling_down"
-                message = "Free-tier AI is cooling down. Retry when the provider quota resets."
+                message = "Free-tier AI quota is temporarily exhausted. Requests retry automatically when a provider becomes available."
+            else:
+                state = "unavailable"
+                message = "AI providers could not complete the request. Your work is saved and retries continue automatically when a provider recovers."
         return {
             "configured": self.configured,
             "primary_provider": self.providers[0].name if self.configured else None,
@@ -863,13 +875,14 @@ class Gateway:
                 continue
             if response.status_code == 429 or response.status_code >= 500:
                 seconds = min(60, self.retry_seconds(response))
+                failure = "quota" if response.status_code == 429 else "upstream"
                 log.warning(
                     "AI provider %s returned HTTP %s; trying next provider",
                     p.name,
                     response.status_code,
                 )
-                self.record_health(p, latency_ms=round((self.clock() - provider_started) * 1000), status=response.status_code, failure="upstream")
-                self.cooldown(p, seconds, reason="upstream")
+                self.record_health(p, latency_ms=round((self.clock() - provider_started) * 1000), status=response.status_code, failure=failure)
+                self.cooldown(p, seconds, reason=failure)
                 retry.append(seconds)
                 continue
             if response.status_code != 200:
@@ -921,11 +934,23 @@ class Gateway:
                     if str(error) == "Invalid map connections"
                     else type(error).__name__
                 )
+                fields = ""
+                if isinstance(error, ValidationError):
+                    fields = ",".join(
+                        sorted(
+                            {
+                                ".".join(str(part) for part in item["loc"] if not isinstance(part, int))
+                                for item in error.errors()
+                            }
+                        )
+                    )
+                    reason = "schema_validation"
                 log.warning(
-                    "AI provider %s rejected structured output (stage=%s reason=%s); trying next provider",
+                    "AI provider %s rejected structured output (stage=%s reason=%s fields=%s); trying next provider",
                     p.name,
                     validation_stage,
                     reason,
+                    fields,
                 )
                 self.record_health(p, latency_ms=round((self.clock() - provider_started) * 1000), status=response.status_code, failure="invalid_output")
                 self.cooldown(p, 15, reason="invalid_output")
