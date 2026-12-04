@@ -617,6 +617,17 @@ def test_swagger_documents_optional_http_bearer_for_protected_routes(env):
     assert "security" not in schema["paths"]["/api/v1/health"]["get"]
 
 
+def test_health_route_returns_json_with_vercel_compatible_telemetry(env):
+    client, _, app = env
+    assert app._telemetry["logs"] is False
+
+    response = client.get("/api/v1/health")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json()["status"] == "ok"
+
+
 def test_local_auth_keeps_anonymous_and_malformed_header_behavior(env):
     client, _, app = env
     app.dependency_overrides.clear()
@@ -657,6 +668,7 @@ def test_local_demo_has_isolated_workspace_and_revocable_session(env):
         json={"email": "DEMO@example.com", "password": "test-only-password"},
     )
     assert result.status_code == 200
+    assert result.headers["content-type"].startswith("application/json")
     data = result.json()
     assert data["profile"]["kind"] == "local-demo"
     assert "password_hash" not in data["profile"]

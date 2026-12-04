@@ -67,6 +67,41 @@ describe("non-JSON API failures", () => {
   });
 });
 
+describe("authentication API responses", () => {
+  it("preserves valid JSON login responses", async () => {
+    const loginResponse = {
+      token: "test-session-token",
+      profile: {
+        uid: "test-user",
+        email: "student@example.com",
+        displayName: "Student",
+        emailVerified: true,
+        kind: "password",
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify(loginResponse), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      ),
+    );
+
+    await expect(
+      api("/auth/email/login", {
+        method: "POST",
+        body: JSON.stringify({
+          email: "student@example.com",
+          password: "test-only-password",
+          remember: false,
+        }),
+      }),
+    ).resolves.toEqual(loginResponse);
+  });
+});
+
 describe("generation job polling", () => {
   it("continues polling after a deferred quota job until it completes", async () => {
     vi.useFakeTimers();

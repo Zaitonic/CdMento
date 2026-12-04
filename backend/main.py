@@ -217,6 +217,11 @@ def create_app(config=None, services=None):
         version="1.0.0",
         lifespan=lifespan,
         openapi_tags=api_tags,
+        # Vercel's serverless runtime installs its own OpenTelemetry logger,
+        # whose API is incompatible with FastAPI's native log instrumentation.
+        # Disable only native request logging; routes and application logging
+        # continue to work normally.
+        telemetry={"logs": False},
     )
     app.state.services = service
     app.state.scholar = ScholarSearch(
