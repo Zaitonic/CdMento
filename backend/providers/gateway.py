@@ -181,7 +181,15 @@ class OpenAICompatibleClient:
                             if event == "[DONE]":
                                 break
                             chunk = json.loads(event)
-                            choice = chunk.get("choices", [{}])[0]
+                            if chunk.get("error"):
+                                raise httpx.DecodingError(
+                                    "Provider stream returned an error",
+                                    request=response.request,
+                                )
+                            choices = chunk.get("choices") or []
+                            if not choices:
+                                continue
+                            choice = choices[0]
                             delta = choice.get("delta", {}).get("content", "")
                             if delta:
                                 content.append(delta)
@@ -199,6 +207,26 @@ class OpenAICompatibleClient:
                 headers=headers,
                 json=payload,
             )
+
+
+def parse_json_object(content):
+    """Parse strict JSON responses, tolerating common model wrappers safely."""
+    if not isinstance(content, str):
+        raise ValueError("The model response was not text.")
+    cleaned = re.sub(
+        r"<(?:think|analysis)\b[^>]*>.*?</(?:think|analysis)\s*>",
+        "",
+        content,
+        flags=re.IGNORECASE | re.DOTALL,
+    ).strip()
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE).strip()
+    start = cleaned.find("{")
+    if start < 0:
+        raise ValueError("The model response did not contain a JSON object.")
+    value, _ = json.JSONDecoder().raw_decode(cleaned[start:])
+    if not isinstance(value, dict):
+        raise ValueError("The model response was not a JSON object.")
+    return value
 
 
 class Gateway:
@@ -253,6 +281,7 @@ class Gateway:
             return
         if not any(
             (
+                settings.numes_api_key,
                 settings.groq_api_key,
                 settings.openrouter_api_key,
                 settings.cloudflare_api_token,
@@ -265,12 +294,15 @@ class Gateway:
         ):
             self.problem = "Add a Groq, OpenRouter, or Cloudflare key to the server .env file to enable AI."
             return
-        if not settings.ai_free_tier_confirmed:
+        numes_free_ready = bool(settings.numes_api_key) and settings.numes_model.strip().endswith(":free")
+        if not settings.ai_free_tier_confirmed and not numes_free_ready:
             if self.freellmapi_diagnostic["status"] == "active":
                 self.freellmapi_diagnostic.update(status="misconfigured", message="AI_FREE_TIER_CONFIRMED must be true")
             self.problem = "Confirm unbilled/free-plan provider accounts in the server configuration first."
             return
-        if self.freellmapi_diagnostic["status"] == "active":
+        if not settings.ai_free_tier_confirmed and self.freellmapi_diagnostic["status"] == "active":
+            self.freellmapi_diagnostic.update(status="misconfigured", message="AI_FREE_TIER_CONFIRMED must be true")
+        if settings.ai_free_tier_confirmed and self.freellmapi_diagnostic["status"] == "active":
             self.providers.append(
                 Provider(
                     "freellmapi",
@@ -282,6 +314,36 @@ class Gateway:
                     min(30, settings.ai_request_timeout_seconds),
                 )
             )
+        if settings.numes_api_key:
+            numes_url = settings.numes_base_url.strip().rstrip("/")
+            parsed_numes_url = urlsplit(numes_url)
+            if (
+                parsed_numes_url.scheme != "https"
+                or parsed_numes_url.hostname != "api.numes.ai"
+                or parsed_numes_url.username
+                or parsed_numes_url.password
+                or parsed_numes_url.query
+                or parsed_numes_url.fragment
+            ):
+                log.warning("Skipping Numes provider: invalid HTTPS base URL")
+            elif not settings.numes_model.strip().endswith(":free"):
+                log.warning("Skipping Numes provider: configured model is not marked free")
+            else:
+                self.providers.append(
+                    Provider(
+                        "numes",
+                        settings.numes_model.strip(),
+                        settings.numes_api_key,
+                        settings.ai_daily_requests,
+                        numes_url,
+                        {},
+                        min(30, settings.ai_request_timeout_seconds),
+                    )
+                )
+        if not settings.ai_free_tier_confirmed:
+            if not self.providers:
+                self.problem = "Numes needs a valid key, HTTPS URL, and :free model, or confirm free-tier providers in server settings."
+            return
         if settings.groq_api_key:
             if settings.groq_model not in {"openai/gpt-oss-120b", "openai/gpt-oss-20b"}:
                 self.problem = "Groq model is outside the approved free-plan allowlist."
@@ -364,7 +426,9 @@ class Gateway:
             existing.add(extra.name)
         order = [name.strip() for name in settings.ai_provider_order.split(",") if name.strip()]
         if not order:
-            order = ["cloudflare", "freellmapi", "groq", "openrouter"]
+            order = ["numes", "cloudflare", "freellmapi", "groq", "openrouter"]
+        if any(provider.name == "numes" for provider in self.providers):
+            order = ["numes", *(name for name in order if name != "numes")]
         if order:
             by_name = {p.name: p for p in self.providers}
             self.providers = [by_name[name] for name in order if name in by_name]
@@ -555,7 +619,7 @@ class Gateway:
                 {"role": "user", "content": prompt},
             ]
         response_format = {"type": "json_object"}
-        if provider.name == "freellmapi" and schema is not None:
+        if provider.name in {"freellmapi", "numes"} and schema is not None:
             strict_schema = schema.model_json_schema()
 
             def require_fields(node):
@@ -607,7 +671,7 @@ class Gateway:
             response_format=response_format,
             extra_payload=extra_payload,
             timeout_seconds=timeout_seconds,
-            stream=provider.name == "freellmapi",
+            stream=provider.name in {"freellmapi", "numes"},
         )
 
     def check_model(self, provider, timeout_seconds=None):
@@ -715,7 +779,7 @@ class Gateway:
                 if choice.get("finish_reason") != "stop":
                     raise ValueError("Incomplete answer")
                 raw = choice["message"]["content"]
-                result = schema.model_validate_json(raw).model_dump()
+                result = schema.model_validate(parse_json_object(raw)).model_dump()
                 if validate:
                     validate(result)
                 result["_ai"] = {"provider": p.name, "model": p.model}

@@ -6,7 +6,9 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=ROOT / ".env", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=(ROOT / ".env", ROOT / "backend" / ".env"), extra="ignore"
+    )
     auth_mode: str = "local"
     data_backend: str = "sqlite"
     data_dir: Path = ROOT / "backend" / "data"
@@ -20,6 +22,9 @@ class Settings(BaseSettings):
     app_base_url: str = "http://127.0.0.1:5173"
     openai_api_key: str = ""
     openai_model: str = "gpt-4.1-mini"
+    numes_api_key: str = ""
+    numes_base_url: str = "https://api.numes.ai/api/v1"
+    numes_model: str = "deepseek/deepseek-v4.1-flash:free"
     ai_enabled: bool = True
     ai_free_tier_confirmed: bool = False
     groq_api_key: str = ""
