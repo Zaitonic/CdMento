@@ -92,6 +92,20 @@ function rememberReviewer(key: string, id: string) {
   }
 }
 
+export function isResumableGenerationJob(
+  job: { kind?: string; request?: { kind?: string }; status?: string; retry_at?: number },
+  kind: string,
+  now = Date.now() / 1000,
+) {
+  return (
+    job.kind === "generate" &&
+    job.request?.kind === kind &&
+    (job.status === "queued" ||
+      job.status === "processing" ||
+      (job.status === "waiting" && (!job.retry_at || job.retry_at <= now)))
+  );
+}
+
 export function useArtifacts(kind: string, sourceId?: string) {
   const ai = useAI();
   const [topic, setTopic] = useState("");
@@ -186,16 +200,11 @@ export function useArtifacts(kind: string, sourceId?: string) {
     });
     api(`/notebooks/${notebook}/jobs`, {}, 15_000)
       .then(async (jobs) => {
-        const job = jobs.find(
-          (j: any) =>
-            j.kind === "generate" &&
-            j.request?.kind === kind &&
-            ["queued", "processing", "waiting"].includes(j.status),
-        );
+        const job = jobs.find((j: any) => isResumableGenerationJob(j, kind));
         if (job) {
           setBusy(true);
           try {
-            await waitForJob(job.id);
+            await waitForJob(job.id, undefined, { stopWhenWaiting: true });
             if (mounted.current) await reload();
           } catch (e: any) {
             if (mounted.current) setError(e.message);
@@ -245,8 +254,8 @@ export function useArtifacts(kind: string, sourceId?: string) {
         },
         30_000,
       );
-      if (response.job_id)
-        await waitForJob(
+      if (response.job_id) {
+        const job = await waitForJob(
           response.job_id,
           (job) => {
             if (mounted.current)
@@ -264,8 +273,15 @@ export function useArtifacts(kind: string, sourceId?: string) {
             // Larger generations can legitimately take longer than the old
             // 20-second per-poll timeout, even when the job will complete.
             pollTimeoutMs: count > 10 ? 90_000 : 60_000,
+            stopWhenWaiting: true,
           },
         );
+        if (job.status === "waiting") {
+          if (mounted.current)
+            setProgress("AI is waiting for provider capacity. You can return later and continue.");
+          return undefined;
+        }
+      }
       if (mounted.current) {
         await reload();
         setActive(response.artifact_id);

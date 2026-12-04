@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { searchBrief } from "./api";
+import { searchBrief, waitForJob } from "./api";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -14,7 +14,7 @@ describe("searchBrief request serialization", () => {
       "google_scholar",
     ];
 
-    await searchBrief("IT fundamentals", sources, "relevance", undefined, undefined, 2023, 2024, [{
+    const paper = {
       id: "paper-1",
       sourceId: "google_scholar",
       title: "IT fundamentals",
@@ -25,7 +25,10 @@ describe("searchBrief request serialization", () => {
       url: "https://example.org/it",
       abstract: "x".repeat(4000),
       citations: 12,
-    }]);
+      sourceName: "Google Scholar",
+      rank: 4,
+    };
+    await searchBrief("IT fundamentals", sources, "relevance", undefined, undefined, 2023, 2024, [paper]);
 
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     const body = JSON.parse(init.body as string);
@@ -34,5 +37,28 @@ describe("searchBrief request serialization", () => {
     expect(body.year_to).toBe(2024);
     expect(body.papers[0].source).toBe("google_scholar");
     expect(body.papers[0].abstract).toHaveLength(3000);
+    expect(body.papers[0]).not.toHaveProperty("sourceId");
+    expect(body.papers[0]).not.toHaveProperty("sourceName");
+    expect(body.papers[0]).not.toHaveProperty("rank");
+    expect(Object.keys(body.papers[0]).sort()).toEqual([
+      "abstract", "authors", "citations", "doi", "id", "source", "title", "url", "venue", "year",
+    ]);
+  });
+});
+
+describe("generation job polling", () => {
+  it("returns deferred quota jobs so the generator can re-enable", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ id: "job-1", status: "waiting", retry_at: 1234 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await waitForJob("job-1", undefined, { stopWhenWaiting: true });
+
+    expect(result.status).toBe("waiting");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

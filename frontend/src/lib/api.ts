@@ -145,16 +145,17 @@ export function searchBrief(
     method: "POST",
     body: json({
       query, sources, sort, year_from: yearFrom, year_to: yearTo,
-      papers: papers.map(({ sourceId, ...paper }) => ({
-        ...paper,
+      papers: papers.map((paper) => ({
         id: paper.id.slice(0, 200),
-        source: sourceId,
+        source: paper.sourceId,
         title: paper.title.slice(0, 500),
+        authors: paper.authors.slice(0, 50),
+        year: paper.year,
         venue: paper.venue?.slice(0, 300),
         doi: paper.doi?.slice(0, 300),
         url: paper.url.slice(0, 2000),
         abstract: paper.abstract?.slice(0, 3000),
-        authors: paper.authors.slice(0, 50),
+        citations: paper.citations,
       })),
     }),
     signal,
@@ -168,6 +169,7 @@ export async function waitForJob(
     timeoutMs?: number;
     pollTimeoutMs?: number;
     signal?: AbortSignal;
+    stopWhenWaiting?: boolean;
   } = {},
 ) {
   const timeoutMs = options.timeoutMs ?? 6 * 60 * 1000;
@@ -193,6 +195,7 @@ export async function waitForJob(
     }
     onProgress?.(job);
     if (job.status === "completed") return job;
+    if (options.stopWhenWaiting && job.status === "waiting") return job;
     if (job.status === "failed") {
       const error = new Error(job.error || "Processing failed.");
       (error as Error & { kind?: string }).kind = job.error_kind;
