@@ -7,6 +7,7 @@ import MentoSearchPage from "./MentoSearchPage";
 import { runMentoSearch } from "./searchProviders";
 
 vi.mock("../../lib/api", () => ({
+  AI_REQUEST_TIMEOUT_MS: 75_000,
   searchBrief: vi.fn(),
 }));
 

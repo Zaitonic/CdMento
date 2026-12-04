@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { FileText, X, Sparkles } from "lucide-react";
 import { useStore } from "../../lib/store";
-import { api, json, waitForJob } from "../../lib/api";
+import { AI_JOB_POLL_TIMEOUT_MS, AI_REQUEST_TIMEOUT_MS, api, json, waitForJob } from "../../lib/api";
 import { useAI, AIAccess } from "../ai/AIAccess";
 
 export function Title({
@@ -252,7 +252,7 @@ export function useArtifacts(kind: string, sourceId?: string) {
             ...extra,
           }),
         },
-        30_000,
+        AI_REQUEST_TIMEOUT_MS,
       );
       if (response.job_id) {
         const job = await waitForJob(
@@ -272,7 +272,7 @@ export function useArtifacts(kind: string, sourceId?: string) {
             // Vercel executes queued jobs while serving the polling request.
             // Larger generations can legitimately take longer than the old
             // 20-second per-poll timeout, even when the job will complete.
-            pollTimeoutMs: count > 10 ? 90_000 : 60_000,
+            pollTimeoutMs: AI_JOB_POLL_TIMEOUT_MS,
           },
         );
       }

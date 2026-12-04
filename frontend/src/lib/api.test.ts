@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { searchBrief, waitForJob } from "./api";
+import { AI_JOB_POLL_TIMEOUT_MS, AI_REQUEST_TIMEOUT_MS, searchBrief, waitForJob } from "./api";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -46,6 +46,13 @@ describe("searchBrief request serialization", () => {
     expect(Object.keys(body.papers[0]).sort()).toEqual([
       "abstract", "authors", "citations", "doi", "id", "source", "title", "url", "venue", "year",
     ]);
+  });
+});
+
+describe("AI request timeout policy", () => {
+  it("leaves room for Vercel to finish long AI generations and job polls", () => {
+    expect(AI_REQUEST_TIMEOUT_MS).toBeGreaterThanOrEqual(65_000);
+    expect(AI_JOB_POLL_TIMEOUT_MS).toBeGreaterThanOrEqual(65_000);
   });
 });
 

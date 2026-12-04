@@ -8,6 +8,8 @@ export class ApiError extends Error {
     super(message);
   }
 }
+export const AI_REQUEST_TIMEOUT_MS = 75_000;
+export const AI_JOB_POLL_TIMEOUT_MS = 70_000;
 let token = "";
 export function setToken(value: string) {
   token = value;
@@ -172,7 +174,7 @@ export async function waitForJob(
   } = {},
 ) {
   const timeoutMs = options.timeoutMs ?? 6 * 60 * 1000;
-  const pollTimeoutMs = options.pollTimeoutMs ?? 20_000;
+  const pollTimeoutMs = options.pollTimeoutMs ?? AI_JOB_POLL_TIMEOUT_MS;
   const deadline = Date.now() + timeoutMs;
   const signal = options.signal;
   for (let i = 0; i < 240; i++) {

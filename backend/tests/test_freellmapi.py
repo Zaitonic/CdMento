@@ -112,7 +112,7 @@ def test_freellmapi_timeouts_are_bounded():
     def handler(request):
         timeout = request.extensions["timeout"]
         assert timeout["connect"] == 5
-        assert timeout["read"] == 25
+        assert timeout["read"] == 45
         return httpx.Response(200, json={"ok": True})
 
     OpenAICompatibleClient(provider, httpx.MockTransport(handler)).complete(

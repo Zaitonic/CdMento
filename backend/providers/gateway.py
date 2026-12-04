@@ -146,7 +146,7 @@ class OpenAICompatibleClient:
             timeout=httpx.Timeout(
                 timeout_seconds or self.provider.timeout_seconds,
                 connect=min(5, timeout_seconds or self.provider.timeout_seconds),
-                read=min(25, timeout_seconds or self.provider.timeout_seconds),
+                read=min(45, timeout_seconds or self.provider.timeout_seconds),
             ),
             verify=ssl.create_default_context(),
             follow_redirects=False,
@@ -398,7 +398,7 @@ class Gateway:
                         settings.ai_daily_requests,
                         numes_url,
                         {},
-                        min(30, settings.ai_request_timeout_seconds),
+                        min(45, settings.ai_request_timeout_seconds),
                     )
                 )
         if not settings.ai_free_tier_confirmed:
@@ -811,19 +811,10 @@ class Gateway:
         attempts = 0
         providers = [p for p in self.providers if not check or check(p.name)]
         attempt_limit = max(len(providers), self.settings.ai_max_failover_attempts)
-        for index, p in enumerate(providers):
+        for p in providers:
             remaining = self.settings.ai_request_timeout_seconds - (self.clock() - started)
             if attempts >= attempt_limit or remaining <= 0:
                 break
-            now = self.clock()
-            available = 0
-            for candidate in providers[index:]:
-                state = self.state(candidate)
-                if (
-                    state.get("retry_at", 0) <= now
-                    and state.get("used", 0) < candidate.daily_limit
-                ):
-                    available += 1
             with self.lock:
                 if not self.reserve(p):
                     value = self.state(p)
@@ -846,7 +837,7 @@ class Gateway:
                     max_tokens,
                     timeout_seconds=max(
                         1,
-                        min(p.timeout_seconds, remaining / max(1, available)),
+                        min(p.timeout_seconds, remaining),
                     ),
                 )
             except httpx.HTTPError as error:

@@ -89,6 +89,37 @@ def test_numes_provider_order_and_streaming_structured_output(tmp_path):
     assert "numes-test-secret" not in json.dumps(gateway.status())
 
 
+def test_numes_gets_full_attempt_timeout_before_backup_providers(tmp_path, monkeypatch):
+    cfg = settings(
+        tmp_path,
+        groq_api_key="groq-test-secret",
+        openrouter_api_key="openrouter-test-secret",
+        openrouter_model="example/model:free",
+    )
+    gateway = Gateway(cfg, Repository(tmp_path))
+    timeouts = {}
+
+    def respond(provider, instructions, prompt, schema, max_tokens, timeout_seconds):
+        timeouts[provider.name] = timeout_seconds
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps(valid_answer())},
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(gateway, "request", respond)
+    result = gateway.complete(GroundedAnswer, "Return JSON", "Explain variables.")
+
+    assert result["_ai"]["provider"] == "numes"
+    assert timeouts["numes"] == 45
+
+
 def test_free_numes_model_does_not_require_global_provider_confirmation(tmp_path):
     cfg = settings(tmp_path, ai_free_tier_confirmed=False)
     gateway = Gateway(cfg, Repository(tmp_path))

@@ -12,7 +12,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { searchBrief, type BriefResponse, type BriefSupport } from '../../lib/api';
+import { AI_REQUEST_TIMEOUT_MS, searchBrief, type BriefResponse, type BriefSupport } from '../../lib/api';
 import { runMentoSearch, SOURCES, type MentoResult } from './searchProviders';
 import { formatCitation, type CitationStyle } from './citation';
 import './search.css';
@@ -182,7 +182,7 @@ export default function MentoSearchPage() {
       const orderedPapers = prefs.sort === 'newest'
         ? [...currentPapers].sort((a, b) => (b.year ?? 0) - (a.year ?? 0))
         : currentPapers;
-      const data = await searchBrief(q, [...sourcePreferences], prefs.sort, controller.signal, 25_000, from, to, orderedPapers);
+      const data = await searchBrief(q, [...sourcePreferences], prefs.sort, controller.signal, AI_REQUEST_TIMEOUT_MS, from, to, orderedPapers);
       if (!controller.signal.aborted) {
         const evidencePapers = data.evidence.map((item, index): MentoResult => ({
           id: item.id,
