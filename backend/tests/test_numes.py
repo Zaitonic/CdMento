@@ -102,7 +102,7 @@ def test_free_numes_model_does_not_require_global_provider_confirmation(tmp_path
 
 
 @pytest.mark.parametrize("failure", ["429", "503", "timeout", "invalid_json"])
-def test_numes_provider_failures_fall_back_to_groq(tmp_path, failure):
+def test_numes_provider_failures_fall_back_to_groq(tmp_path, failure, caplog):
     calls = []
 
     def handler(request):
@@ -132,6 +132,10 @@ def test_numes_provider_failures_fall_back_to_groq(tmp_path, failure):
     assert result["_ai"]["provider"] == "groq"
     assert calls == ["api.numes.ai", "api.groq.com"]
     assert "numes-test-secret" not in json.dumps(gateway.status())
+    assert "AI provider numes" in caplog.text
+    if failure in {"429", "503"}:
+        assert f"HTTP {failure}" in caplog.text
+    assert "numes-test-secret" not in caplog.text
 
 
 def test_failover_continues_after_first_backup_fails(tmp_path):

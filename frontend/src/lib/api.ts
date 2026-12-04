@@ -169,7 +169,6 @@ export async function waitForJob(
     timeoutMs?: number;
     pollTimeoutMs?: number;
     signal?: AbortSignal;
-    stopWhenWaiting?: boolean;
   } = {},
 ) {
   const timeoutMs = options.timeoutMs ?? 6 * 60 * 1000;
@@ -195,13 +194,18 @@ export async function waitForJob(
     }
     onProgress?.(job);
     if (job.status === "completed") return job;
-    if (options.stopWhenWaiting && job.status === "waiting") return job;
     if (job.status === "failed") {
       const error = new Error(job.error || "Processing failed.");
       (error as Error & { kind?: string }).kind = job.error_kind;
       throw error;
     }
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const retryDelay =
+      job.status === "waiting" && job.retry_at
+        ? Math.max(1500, job.retry_at * 1000 - Date.now())
+        : 1500;
+    await new Promise((resolve) =>
+      setTimeout(resolve, Math.min(retryDelay, Math.max(0, deadline - Date.now()))),
+    );
   }
   throw new Error(
     "Processing is still running. You can return to this notebook later.",

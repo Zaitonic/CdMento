@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { searchBrief, waitForJob } from "./api";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
 describe("searchBrief request serialization", () => {
   it("sends all supported source IDs and clamps paper fields to the API schema", async () => {
@@ -47,18 +50,32 @@ describe("searchBrief request serialization", () => {
 });
 
 describe("generation job polling", () => {
-  it("returns deferred quota jobs so the generator can re-enable", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ id: "job-1", status: "waiting", retry_at: 1234 }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      }),
-    );
+  it("continues polling after a deferred quota job until it completes", async () => {
+    vi.useFakeTimers();
+    const retryAt = Math.ceil(Date.now() / 1000) + 5;
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: "job-1", status: "waiting", retry_at: retryAt }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: "job-1", status: "completed" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
     vi.stubGlobal("fetch", fetchMock);
 
-    const result = await waitForJob("job-1", undefined, { stopWhenWaiting: true });
-
-    expect(result.status).toBe("waiting");
+    const pending = waitForJob("job-1", undefined, { timeoutMs: 10_000 });
+    await vi.advanceTimersByTimeAsync(0);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(6_000);
+    const result = await pending;
+
+    expect(result.status).toBe("completed");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

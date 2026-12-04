@@ -776,7 +776,12 @@ class Gateway:
                         min(p.timeout_seconds, remaining / max(1, available)),
                     ),
                 )
-            except httpx.HTTPError:
+            except httpx.HTTPError as error:
+                log.warning(
+                    "AI provider %s network failure (%s); trying next provider",
+                    p.name,
+                    type(error).__name__,
+                )
                 self.record_health(
                     p,
                     latency_ms=round((self.clock() - provider_started) * 1000),
@@ -786,18 +791,33 @@ class Gateway:
                 retry.append(60)
                 continue
             if response.status_code in (401, 403):
+                log.warning(
+                    "AI provider %s returned HTTP %s; trying next provider",
+                    p.name,
+                    response.status_code,
+                )
                 self.record_health(p, latency_ms=round((self.clock() - provider_started) * 1000), status=response.status_code, failure="authentication")
                 self.cooldown(p, 300, reason="authentication")
                 retry.append(300)
                 continue
             if response.status_code == 429 or response.status_code >= 500:
                 seconds = min(60, self.retry_seconds(response))
+                log.warning(
+                    "AI provider %s returned HTTP %s; trying next provider",
+                    p.name,
+                    response.status_code,
+                )
                 self.record_health(p, latency_ms=round((self.clock() - provider_started) * 1000), status=response.status_code, failure="upstream")
                 self.cooldown(p, seconds, reason="upstream")
                 retry.append(seconds)
                 continue
             if response.status_code != 200:
                 # Never expose provider error bodies (which may echo credentials/prompts).
+                log.warning(
+                    "AI provider %s returned HTTP %s; trying next provider",
+                    p.name,
+                    response.status_code,
+                )
                 self.record_health(p, latency_ms=round((self.clock() - provider_started) * 1000), status=response.status_code, failure="upstream")
                 self.cooldown(p, 300, reason="upstream")
                 retry.append(300)
@@ -817,6 +837,7 @@ class Gateway:
                 if validate:
                     validate(result)
                 result["_ai"] = {"provider": p.name, "model": p.model}
+                log.info("AI provider %s served request with HTTP 200", p.name)
                 self.record_health(
                     p,
                     latency_ms=round((self.clock() - provider_started) * 1000),
@@ -827,6 +848,10 @@ class Gateway:
                 raise
             except (ValueError, ValidationError, KeyError, IndexError, TypeError):
                 invalid_output = True
+                log.warning(
+                    "AI provider %s returned invalid structured output; trying next provider",
+                    p.name,
+                )
                 self.record_health(p, latency_ms=round((self.clock() - provider_started) * 1000), status=response.status_code, failure="invalid_output")
                 self.cooldown(p, 15, reason="invalid_output")
                 retry.append(15)

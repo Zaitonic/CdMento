@@ -4,14 +4,14 @@ import { isResumableGenerationJob } from "./StudyShared";
 describe("generation job recovery", () => {
   const now = 1_800_000_000;
 
-  it("does not restore a busy state for a quota job whose retry time is in the future", () => {
+  it("resumes a quota job whose retry time is in the future", () => {
     expect(
       isResumableGenerationJob(
         { kind: "generate", request: { kind: "flashcards" }, status: "waiting", retry_at: now + 60 },
         "flashcards",
         now,
       ),
-    ).toBe(false);
+    ).toBe(true);
   });
 
   it.each(["queued", "processing"] as const)("resumes an active %s job", (status) => {
