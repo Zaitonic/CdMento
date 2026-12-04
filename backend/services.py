@@ -427,11 +427,14 @@ class Services:
             "request": request,
             "sources": sorted((s["id"], s.get("checksum"), s["name"]) for s in sources),
             "model": [
+                self.settings.numes_model,
+                self.settings.numes_base_url,
                 self.settings.groq_model,
                 self.settings.openrouter_model,
                 self.settings.cloudflare_model,
                 self.settings.freellmapi_model,
                 self.settings.freellmapi_base_url,
+                self.settings.ai_provider_order,
             ],
             "version": PROMPT_REVISION,
         }

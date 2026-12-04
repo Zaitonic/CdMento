@@ -611,7 +611,7 @@ class AIService:
                     f"Valid source_ids (copy exactly, without a SOURCE prefix): {json.dumps(sorted(allowed))}. "
                     "Cards: one testable idea each, grounded in a verbatim quote. "
                     "Quiz: four plausible distinct choices, one correct answer, with explanation. "
-                    "Maps: every edge source and target MUST exactly match an id in nodes. Never reference an undeclared node. Only include relationships explicitly supported by the evidence; return edges=[] when the concepts have no stated relationship. Never add an edge labeled not related. "
+                    "Maps: every node needs a visible, non-empty concept label; never use a whitespace-only label. Every edge source and target MUST exactly match an id in nodes. Never reference an undeclared node. Only include relationships explicitly supported by the evidence; return edges=[] when the concepts have no stated relationship. Never add an edge labeled not related. "
                     "Use short questions, plain explanations, and clear concept labels. "
                     "Do not put raw source IDs in questions, answers, explanations, or labels. "
                     "Use only the passages below; do not claim whole-document coverage.\n"
@@ -625,7 +625,8 @@ class AIService:
                 remapped = {}
                 used_ids = {node["id"] for node in combined["nodes"]}
                 for item in result["nodes"]:
-                    identity = item.get("label", "").strip().casefold()
+                    label = item.get("label", "").strip() or request.get("topic", "").strip()
+                    identity = label.casefold()
                     if not identity or identity in seen:
                         continue
                     seen.add(identity)
@@ -634,7 +635,7 @@ class AIService:
                         node_id = f"{item['id']}-{len(used_ids) + 1}"
                     used_ids.add(node_id)
                     remapped[item["id"]] = node_id
-                    combined["nodes"].append({**item, "id": node_id})
+                    combined["nodes"].append({**item, "id": node_id, "label": label})
                 combined["edges"].extend(
                     {
                         **edge,

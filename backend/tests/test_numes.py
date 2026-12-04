@@ -4,9 +4,11 @@ import httpx
 import pytest
 
 from backend.config import Settings
+from backend.ai import AIService
 from backend.providers.gateway import Gateway, parse_json_object
 from backend.repository import Repository
 from backend.schemas import GroundedAnswer
+from backend.services import Services
 
 
 def settings(tmp_path, **overrides):
@@ -93,6 +95,10 @@ def test_free_numes_model_does_not_require_global_provider_confirmation(tmp_path
 
     assert gateway.configured
     assert [provider.name for provider in gateway.providers] == ["numes"]
+    status = gateway.status()
+    assert status["numes_configured"] is True
+    assert status["numes_primary"] is True
+    assert status["primary_provider"] == "numes"
 
 
 @pytest.mark.parametrize("failure", ["429", "503", "timeout"])
@@ -145,3 +151,40 @@ def test_numes_provider_rejects_non_free_model_without_disabling_fallback(
 def test_json_parser_removes_common_reasoning_and_markdown_wrappers():
     result = parse_json_object('<think>private reasoning</think>\n```json\n{"ok":true}\n```')
     assert result == {"ok": True}
+
+
+def test_mindmap_uses_topic_when_numes_returns_blank_node_label(tmp_path):
+    cfg = settings(tmp_path)
+    repo = Repository(tmp_path)
+    ai = AIService(cfg, repo)
+
+    def complete(schema, system, prompt, validate, max_tokens=None):
+        result = {
+            "nodes": [{"id": "central", "label": "   ", "source_ids": ["source-1"]}],
+            "edges": [],
+            "_ai": {"provider": "numes", "model": cfg.numes_model},
+        }
+        validate(result)
+        return result
+
+    ai.gateway.complete = complete
+    generated = ai.generate(
+        {"kind": "mindmap", "count": 1, "difficulty": "easy", "topic": "Photosynthesis", "pages": None},
+        [{"id": "source-1", "name": "Notes", "chunks": [{"section": 1, "text": "Photosynthesis uses light."}]}],
+    )
+
+    assert generated["nodes"][0]["label"] == "Photosynthesis"
+    assert generated["_ai"]["provider"] == "numes"
+
+
+def test_generation_cache_key_changes_with_numes_configuration(tmp_path):
+    request = {"kind": "mindmap", "topic": "Photosynthesis", "count": 1}
+    sources = [{"id": "source-1", "name": "Notes", "checksum": "abc"}]
+    first = settings(tmp_path / "first")
+    second = settings(tmp_path / "second", numes_model="deepseek/another-free-model:free")
+    first_repo, second_repo = Repository(tmp_path / "first"), Repository(tmp_path / "second")
+
+    first_service = Services(first, first_repo, object(), AIService(first, first_repo))
+    second_service = Services(second, second_repo, object(), AIService(second, second_repo))
+
+    assert first_service.cache_key(request, sources) != second_service.cache_key(request, sources)

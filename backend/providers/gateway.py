@@ -586,6 +586,9 @@ class Gateway:
                 message = "Free-tier AI is cooling down. Retry when the provider quota resets."
         return {
             "configured": self.configured,
+            "primary_provider": self.providers[0].name if self.configured else None,
+            "numes_configured": self.configured and any(p.name == "numes" for p in self.providers),
+            "numes_primary": self.configured and bool(self.providers) and self.providers[0].name == "numes",
             "state": state,
             "free_only": True,
             "message": message,
