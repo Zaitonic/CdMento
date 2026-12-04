@@ -347,18 +347,19 @@ class Gateway:
         if settings.groq_api_key:
             if settings.groq_model not in {"openai/gpt-oss-120b", "openai/gpt-oss-20b"}:
                 self.problem = "Groq model is outside the approved free-plan allowlist."
-                return
-            self.providers.append(
-                Provider(
-                    "groq",
-                    settings.groq_model,
-                    settings.groq_api_key,
-                    settings.ai_daily_requests,
-                    "https://api.groq.com/openai/v1",
-                    {},
-                    settings.ai_request_timeout_seconds,
+                log.warning("Skipping Groq provider: model is outside the approved free-plan allowlist")
+            else:
+                self.providers.append(
+                    Provider(
+                        "groq",
+                        settings.groq_model,
+                        settings.groq_api_key,
+                        settings.ai_daily_requests,
+                        "https://api.groq.com/openai/v1",
+                        {},
+                        settings.ai_request_timeout_seconds,
+                    )
                 )
-            )
         if settings.openrouter_api_key:
             model = settings.openrouter_model
             if (
@@ -367,18 +368,19 @@ class Gateway:
                 or ":online" in model
             ):
                 self.problem = "OpenRouter requires an explicit :free model. Paid fallback models are not allowed."
-                return
-            self.providers.append(
-                Provider(
-                    "openrouter",
-                    model,
-                    settings.openrouter_api_key,
-                    min(40, settings.ai_daily_requests),
-                    "https://openrouter.ai/api/v1",
-                    {},
-                    settings.ai_request_timeout_seconds,
+                log.warning("Skipping OpenRouter provider: an explicit :free model is required")
+            else:
+                self.providers.append(
+                    Provider(
+                        "openrouter",
+                        model,
+                        settings.openrouter_api_key,
+                        min(40, settings.ai_daily_requests),
+                        "https://openrouter.ai/api/v1",
+                        {},
+                        settings.ai_request_timeout_seconds,
+                    )
                 )
-            )
         if (
             settings.cloudflare_api_token
             and not settings.cloudflare_free_tier_confirmed
@@ -389,23 +391,22 @@ class Gateway:
         if settings.cloudflare_api_token and settings.cloudflare_free_tier_confirmed:
             if not re.fullmatch(r"[a-fA-F0-9]{32}", settings.cloudflare_account_id):
                 self.problem = "Cloudflare requires a valid 32-character account ID."
-                return
-            if settings.cloudflare_model != "@cf/meta/llama-3.3-70b-instruct-fp8-fast":
-                self.problem = (
-                    "Cloudflare model is outside the approved Workers Free allowlist."
+                log.warning("Skipping Cloudflare provider: account ID is invalid")
+            elif settings.cloudflare_model != "@cf/meta/llama-3.3-70b-instruct-fp8-fast":
+                self.problem = "Cloudflare model is outside the approved Workers Free allowlist."
+                log.warning("Skipping Cloudflare provider: model is outside the approved Workers Free allowlist")
+            else:
+                self.providers.append(
+                    Provider(
+                        "cloudflare",
+                        settings.cloudflare_model,
+                        settings.cloudflare_api_token,
+                        settings.ai_daily_requests,
+                        f"https://api.cloudflare.com/client/v4/accounts/{settings.cloudflare_account_id}/ai/v1",
+                        {},
+                        settings.ai_request_timeout_seconds,
+                    )
                 )
-                return
-            self.providers.append(
-                Provider(
-                    "cloudflare",
-                    settings.cloudflare_model,
-                    settings.cloudflare_api_token,
-                    settings.ai_daily_requests,
-                    f"https://api.cloudflare.com/client/v4/accounts/{settings.cloudflare_account_id}/ai/v1",
-                    {},
-                    settings.ai_request_timeout_seconds,
-                )
-            )
         builtin = (
             ("gemini", settings.gemini_api_key, settings.gemini_base_url, settings.gemini_model),
             ("cerebras", settings.cerebras_api_key, settings.cerebras_base_url, settings.cerebras_model),
@@ -434,7 +435,9 @@ class Gateway:
             self.providers = [by_name[name] for name in order if name in by_name]
             self.providers += [p for p in by_name.values() if p.name not in order]
         if not self.providers:
-            self.problem = "Add a Groq, OpenRouter, or Cloudflare key to the server .env file to enable AI."
+            self.problem = self.problem or "Add a Groq, OpenRouter, or Cloudflare key to the server .env file to enable AI."
+        else:
+            self.problem = ""
 
     @property
     def configured(self):
@@ -469,8 +472,24 @@ class Gateway:
 
         for _ in range(8):
             value = self.state(provider)
-            if value.get("retry_at", 0) > self.clock():
-                return False
+            now = self.clock()
+            retry_at = value.get("retry_at", 0)
+            if retry_at > now:
+                cooldown_limit = 300 if value.get("failure_reason") == "authentication" else 15 if value.get("failure_reason") == "invalid_output" else 60
+                if retry_at > now + cooldown_limit:
+                    try:
+                        self.repo.put(
+                            self.OWNER,
+                            "providers",
+                            {**value, "retry_at": now + cooldown_limit},
+                            expected=value.get("revision", 0),
+                        )
+                    except Conflict:
+                        continue
+                    value = self.state(provider)
+                    retry_at = value.get("retry_at", 0)
+                if retry_at > now:
+                    return False
             if value.get("used", 0) >= provider.daily_limit:
                 return False
             try:
@@ -717,12 +736,21 @@ class Gateway:
         invalid_output = False
         started = self.clock()
         attempts = 0
-        for p in self.providers:
+        providers = [p for p in self.providers if not check or check(p.name)]
+        attempt_limit = max(len(providers), self.settings.ai_max_failover_attempts)
+        for index, p in enumerate(providers):
             remaining = self.settings.ai_request_timeout_seconds - (self.clock() - started)
-            if attempts >= self.settings.ai_max_failover_attempts or remaining <= 0:
+            if attempts >= attempt_limit or remaining <= 0:
                 break
-            if check and not check(p.name):
-                continue
+            now = self.clock()
+            available = 0
+            for candidate in providers[index:]:
+                state = self.state(candidate)
+                if (
+                    state.get("retry_at", 0) <= now
+                    and state.get("used", 0) < candidate.daily_limit
+                ):
+                    available += 1
             with self.lock:
                 if not self.reserve(p):
                     value = self.state(p)
@@ -743,7 +771,10 @@ class Gateway:
                     prompt,
                     schema,
                     max_tokens,
-                    timeout_seconds=max(1, min(p.timeout_seconds, remaining)),
+                    timeout_seconds=max(
+                        1,
+                        min(p.timeout_seconds, remaining / max(1, available)),
+                    ),
                 )
             except httpx.HTTPError:
                 self.record_health(
@@ -760,9 +791,9 @@ class Gateway:
                 retry.append(300)
                 continue
             if response.status_code == 429 or response.status_code >= 500:
-                seconds = self.retry_seconds(response)
+                seconds = min(60, self.retry_seconds(response))
                 self.record_health(p, latency_ms=round((self.clock() - provider_started) * 1000), status=response.status_code, failure="upstream")
-                self.cooldown(p, seconds)
+                self.cooldown(p, seconds, reason="upstream")
                 retry.append(seconds)
                 continue
             if response.status_code != 200:

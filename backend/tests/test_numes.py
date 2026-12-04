@@ -5,7 +5,7 @@ import pytest
 
 from backend.config import Settings
 from backend.ai import AIService
-from backend.providers.gateway import Gateway, parse_json_object
+from backend.providers.gateway import AIUnavailable, Gateway, parse_json_object
 from backend.repository import Repository
 from backend.schemas import GroundedAnswer
 from backend.services import Services
@@ -101,7 +101,7 @@ def test_free_numes_model_does_not_require_global_provider_confirmation(tmp_path
     assert status["primary_provider"] == "numes"
 
 
-@pytest.mark.parametrize("failure", ["429", "503", "timeout"])
+@pytest.mark.parametrize("failure", ["429", "503", "timeout", "invalid_json"])
 def test_numes_provider_failures_fall_back_to_groq(tmp_path, failure):
     calls = []
 
@@ -110,6 +110,8 @@ def test_numes_provider_failures_fall_back_to_groq(tmp_path, failure):
         if request.url.host == "api.numes.ai":
             if failure == "timeout":
                 raise httpx.ReadTimeout("upstream timeout", request=request)
+            if failure == "invalid_json":
+                return stream_response("not-json")
             return httpx.Response(int(failure), headers={"Retry-After": "1"})
         return httpx.Response(
             200,
@@ -130,6 +132,113 @@ def test_numes_provider_failures_fall_back_to_groq(tmp_path, failure):
     assert result["_ai"]["provider"] == "groq"
     assert calls == ["api.numes.ai", "api.groq.com"]
     assert "numes-test-secret" not in json.dumps(gateway.status())
+
+
+def test_failover_continues_after_first_backup_fails(tmp_path):
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.host)
+        if request.url.host == "openrouter.ai":
+            return httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(valid_answer())}}]},
+            )
+        return httpx.Response(503, headers={"Retry-After": "1"})
+
+    cfg = settings(
+        tmp_path,
+        groq_api_key="groq-test-secret",
+        openrouter_api_key="openrouter-test-secret",
+        openrouter_model="example/model:free",
+    )
+    gateway = Gateway(cfg, Repository(tmp_path), httpx.MockTransport(handler))
+
+    result = gateway.complete(GroundedAnswer, "JSON", "question")
+
+    assert result["_ai"]["provider"] == "openrouter"
+    assert calls == ["api.numes.ai", "api.groq.com", "openrouter.ai"]
+
+
+def test_all_configured_providers_are_tried_even_above_attempt_setting(tmp_path):
+    extras = [
+        {
+            "name": f"backup-{index}",
+            "base_url": f"https://backup-{index}.test/v1",
+            "api_key": f"backup-test-key-{index}",
+            "model": "test-model",
+            "timeout_seconds": 5,
+        }
+        for index in range(6)
+    ]
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.host)
+        if request.url.host == "backup-5.test":
+            return httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(valid_answer())}}]},
+            )
+        return httpx.Response(503, headers={"Retry-After": "1"})
+
+    cfg = settings(
+        tmp_path,
+        ai_max_failover_attempts=1,
+        extra_ai_providers_json=json.dumps(extras),
+    )
+    gateway = Gateway(cfg, Repository(tmp_path), httpx.MockTransport(handler))
+
+    result = gateway.complete(GroundedAnswer, "JSON", "question")
+
+    assert result["_ai"]["provider"] == "backup-5"
+    assert calls == ["api.numes.ai", *(f"backup-{index}.test" for index in range(6))]
+
+
+def test_all_providers_fail_before_capacity_wait_is_returned(tmp_path):
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.host)
+        return httpx.Response(429, headers={"Retry-After": "3600"})
+
+    cfg = settings(
+        tmp_path,
+        groq_api_key="groq-test-secret",
+        openrouter_api_key="openrouter-test-secret",
+        openrouter_model="example/model:free",
+    )
+    gateway = Gateway(cfg, Repository(tmp_path), httpx.MockTransport(handler))
+
+    with pytest.raises(AIUnavailable) as caught:
+        gateway.complete(GroundedAnswer, "JSON", "question")
+
+    assert caught.value.retry_after == 60
+    assert calls == ["api.numes.ai", "api.groq.com", "openrouter.ai"]
+
+
+def test_existing_provider_cooldown_is_clamped_to_one_minute(tmp_path):
+    cfg = settings(tmp_path)
+    gateway = Gateway(cfg, Repository(tmp_path), clock=lambda: 1000)
+    numes = next(provider for provider in gateway.providers if provider.name == "numes")
+    gateway.cooldown(numes, 3600, reason="upstream")
+
+    assert gateway.reserve(numes) is False
+    assert gateway.state(numes)["retry_at"] == 1060
+
+
+def test_misconfigured_backup_does_not_disable_healthy_numes(tmp_path):
+    gateway = Gateway(
+        settings(
+            tmp_path,
+            groq_api_key="groq-test-secret",
+            groq_model="unsupported-model",
+        ),
+        Repository(tmp_path),
+    )
+
+    assert gateway.configured
+    assert [provider.name for provider in gateway.providers] == ["numes"]
 
 
 @pytest.mark.parametrize(

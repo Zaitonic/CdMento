@@ -51,8 +51,8 @@ class Settings(BaseSettings):
     nvidia_model: str = "meta/llama-3.3-70b-instruct"
     extra_ai_providers_json: str = ""
     ai_provider_order: str = ""
-    ai_max_failover_attempts: int = Field(default=5, ge=1, le=10)
-    ai_request_timeout_seconds: int = Field(default=45, ge=5, le=60)
+    ai_max_failover_attempts: int = Field(default=10, ge=1, le=100)
+    ai_request_timeout_seconds: int = Field(default=60, ge=5, le=60)
     semantic_scholar_api_key: str = ""
     serpapi_api_key: str = ""
     serper_api_key: str = ""

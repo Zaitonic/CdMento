@@ -144,13 +144,13 @@ def test_provider_refusal_does_not_bypass_to_backup(tmp_path):
 @pytest.mark.parametrize(
     "model", ["openai/gpt-4.1", "openrouter/auto", "model:free:online"]
 )
-def test_paid_openrouter_model_rejected(tmp_path, model):
+def test_paid_openrouter_model_is_skipped_without_disabling_groq(tmp_path, model):
     gateway = Gateway(
         config(tmp_path, openrouter_api_key="router-secret", openrouter_model=model),
         Repository(tmp_path),
     )
-    with pytest.raises(ValueError, match=":free"):
-        gateway.require()
+    gateway.require()
+    assert [provider.name for provider in gateway.providers] == ["groq"]
 
 
 def test_openrouter_price_ceiling_and_no_paid_fallback(tmp_path):
@@ -229,7 +229,7 @@ def test_all_exhausted_providers_return_retry_without_secrets(tmp_path):
     )
     with pytest.raises(AIUnavailable) as caught:
         gateway.complete(GroundedAnswer, "JSON", "material")
-    assert caught.value.retry_after == 90
+    assert caught.value.retry_after == 60
     assert "secret" not in str(caught.value) and "private" not in str(caught.value)
 
 
