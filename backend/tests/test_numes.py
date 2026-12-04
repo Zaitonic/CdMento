@@ -5,9 +5,9 @@ import pytest
 
 from backend.config import Settings
 from backend.ai import AIService
-from backend.providers.gateway import AIUnavailable, Gateway, parse_json_object
+from backend.providers.gateway import AIUnavailable, Gateway, normalize_structured_output, parse_json_object
 from backend.repository import Repository
-from backend.schemas import GroundedAnswer
+from backend.schemas import CardBatch, ConceptMap, GroundedAnswer, QuizBatch, ReviewerBatch
 from backend.services import Services
 
 
@@ -264,6 +264,68 @@ def test_numes_provider_rejects_non_free_model_without_disabling_fallback(
 def test_json_parser_removes_common_reasoning_and_markdown_wrappers():
     result = parse_json_object('<think>private reasoning</think>\n```json\n{"ok":true}\n```')
     assert result == {"ok": True}
+
+
+@pytest.mark.parametrize(
+    ("schema", "payload", "expected"),
+    [
+        (
+            QuizBatch,
+            {"analysis": "ignored", "items": [{"question": "Where is DNA stored?", "choices": ["Nucleus", "Ribosome", "Membrane", "Cytoplasm"], "correct_answer": "A", "explanation": "The nucleus stores genetic information.", "source_id": "source-1", "concept": "Nucleus", "extra": "ignored"}]},
+            {"questions": [{"question": "Where is DNA stored?", "options": ["Nucleus", "Ribosome", "Membrane", "Cytoplasm"], "correct": 0, "explanation": "The nucleus stores genetic information.", "source_ids": ["source-1"], "concept": "Nucleus"}]},
+        ),
+        (
+            CardBatch,
+            {"flashcards": [{"question": "What do ribosomes do?", "answer": "They assemble proteins.", "concept": "Ribosomes", "source_id": "source-1", "extra": True}]},
+            {"cards": [{"question": "What do ribosomes do?", "answer": "They assemble proteins.", "concept": "Ribosomes", "source_ids": ["source-1"]}]},
+        ),
+        (
+            ConceptMap,
+            {"concepts": [{"id": "nucleus", "label": "Nucleus", "source_ids": ["source-1"]}], "relationships": [], "reasoning": "ignored"},
+            {"nodes": [{"id": "nucleus", "label": "Nucleus", "source_ids": ["source-1"]}], "edges": []},
+        ),
+        (
+            ReviewerBatch,
+            {"title": "Cells", "summary": "Cells contain structures.", "sections": [{"heading": "Nucleus", "content": "Stores genetic information."}], "practiceQuestions": [], "warnings": [], "extra": "ignored"},
+            {"title": "Cells", "overview": "Cells contain structures.", "sections": [{"heading": "Nucleus", "content": "Stores genetic information."}], "practice_questions": [], "warnings": []},
+        ),
+    ],
+)
+def test_deepseek_style_structured_outputs_normalize_without_weakening_required_fields(
+    schema, payload, expected
+):
+    wrapped = '<think>brief internal reasoning</think>\n```json\n' + json.dumps(payload) + '\n```'
+    normalized = normalize_structured_output(schema, parse_json_object(wrapped))
+
+    assert normalized == expected
+    assert schema.model_validate(normalized)
+
+
+def test_quiz_normalization_does_not_allow_unknown_source_ids(tmp_path, caplog):
+    payload = {
+        "questions": [{
+            "question": "Where is DNA stored?",
+            "options": ["Nucleus", "Ribosome", "Membrane", "Cytoplasm"],
+            "correct": "Nucleus",
+            "explanation": "The nucleus stores genetic information.",
+            "source_id": "invented-source",
+            "concept": "Nucleus",
+        }]
+    }
+    ai = AIService(
+        settings(tmp_path),
+        Repository(tmp_path),
+        httpx.MockTransport(lambda request: stream_response(
+            '<think>reasoning</think>\n```json\n' + json.dumps(payload) + '\n```'
+        )),
+    )
+
+    with pytest.raises(AIUnavailable, match="source or format checks"):
+        ai.generate(
+            {"kind": "quiz", "topic": "cells", "count": 1, "difficulty": "easy", "pages": None},
+            [{"id": "source-1", "name": "Cells", "text": "The nucleus stores genetic information."}],
+        )
+    assert "stage=source validation reason=unsupported_source_reference" in caplog.text
 
 
 def test_mindmap_uses_topic_when_numes_returns_blank_node_label(tmp_path):

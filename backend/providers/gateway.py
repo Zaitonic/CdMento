@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from typing import get_args
 from urllib.parse import urlsplit
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -227,6 +228,66 @@ def parse_json_object(content):
     if not isinstance(value, dict):
         raise ValueError("The model response was not a JSON object.")
     return value
+
+
+def normalize_structured_output(model, value):
+    """Keep schema fields, map narrow provider aliases, and leave validation strict."""
+    if isinstance(value, list):
+        args = get_args(model)
+        return [normalize_structured_output(args[0], item) for item in value] if args else value
+    if not isinstance(value, dict):
+        return value
+
+    fields = getattr(model, "model_fields", None)
+    if not fields:
+        return value
+
+    aliases = {
+        "source_ids": ("source_id",),
+        **{
+            "CardBatch": {"cards": ("flashcards", "items")},
+            "QuizBatch": {"questions": ("items",)},
+            "QuizQuestion": {
+                "options": ("choices",),
+                "correct": ("correct_answer",),
+            },
+            "ConceptMap": {"nodes": ("concepts",), "edges": ("relationships",)},
+            "ReviewerBatch": {
+                "overview": ("summary",),
+                "practice_questions": ("practiceQuestions",),
+            },
+        }.get(model.__name__, {}),
+    }
+    normalized = {}
+    for name, field in fields.items():
+        key = next(
+            (
+                candidate
+                for candidate in (name, *aliases.get(name, ()))
+                if candidate in value
+            ),
+            None,
+        )
+        if key is None:
+            continue
+        field_value = value[key]
+        if name == "source_ids" and isinstance(field_value, str):
+            field_value = [field_value]
+        elif model.__name__ == "QuizQuestion" and name == "correct" and isinstance(field_value, str):
+            options = value.get("options", value.get("choices", []))
+            answer = field_value.strip()
+            if isinstance(options, list):
+                matches = [
+                    index
+                    for index, option in enumerate(options)
+                    if isinstance(option, str) and option.strip() == answer
+                ]
+                if len(matches) == 1:
+                    field_value = matches[0]
+                elif answer.upper() in {"A", "B", "C", "D"}:
+                    field_value = ord(answer.upper()) - ord("A")
+        normalized[name] = normalize_structured_output(field.annotation, field_value)
+    return normalized
 
 
 class Gateway:
@@ -822,6 +883,7 @@ class Gateway:
                 self.cooldown(p, 300, reason="upstream")
                 retry.append(300)
                 continue
+            validation_stage = "provider response"
             try:
                 data = response.json()
                 choice = data["choices"][0]
@@ -833,8 +895,12 @@ class Gateway:
                 if choice.get("finish_reason") != "stop":
                     raise ValueError("Incomplete answer")
                 raw = choice["message"]["content"]
-                result = schema.model_validate(parse_json_object(raw)).model_dump()
+                validation_stage = "json parsing"
+                parsed = normalize_structured_output(schema, parse_json_object(raw))
+                validation_stage = "schema validation"
+                result = schema.model_validate(parsed).model_dump()
                 if validate:
+                    validation_stage = "source validation"
                     validate(result)
                 result["_ai"] = {"provider": p.name, "model": p.model}
                 log.info("AI provider %s served request with HTTP 200", p.name)
@@ -846,11 +912,20 @@ class Gateway:
                 return result
             except AIRefused:
                 raise
-            except (ValueError, ValidationError, KeyError, IndexError, TypeError):
+            except (ValueError, ValidationError, KeyError, IndexError, TypeError) as error:
                 invalid_output = True
+                reason = (
+                    "unsupported_source_reference"
+                    if str(error) == "Unsupported source reference"
+                    else "invalid_map_connections"
+                    if str(error) == "Invalid map connections"
+                    else type(error).__name__
+                )
                 log.warning(
-                    "AI provider %s returned invalid structured output; trying next provider",
+                    "AI provider %s rejected structured output (stage=%s reason=%s); trying next provider",
                     p.name,
+                    validation_stage,
+                    reason,
                 )
                 self.record_health(p, latency_ms=round((self.clock() - provider_started) * 1000), status=response.status_code, failure="invalid_output")
                 self.cooldown(p, 15, reason="invalid_output")
