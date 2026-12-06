@@ -91,6 +91,7 @@ BRIEF_SYSTEM = (
 
 BRIEF_INSTRUCTION = (
     "Synthesize the requested topic from the retrieved papers, not from general knowledge. "
+    "Always include a concise 'title' string (under 120 characters) for the brief. "
     "Write a 2-4 sentence overview that names the specific approach or finding reported. "
     "Use 2-4 sections with specific headings; give each 1-2 non-redundant points. "
     "Each point is one complete sentence of 10-30 words describing a reported method, "

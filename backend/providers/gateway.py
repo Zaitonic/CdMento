@@ -182,6 +182,8 @@ class OpenAICompatibleClient:
         extra_payload=None,
         timeout_seconds=None,
         stream=False,
+        first_token_timeout_seconds=None,
+        idle_timeout_seconds=None,
     ):
         payload = {
             "model": self.provider.model,
@@ -201,8 +203,19 @@ class OpenAICompatibleClient:
             "X-Request-Id": uuid.uuid4().hex,
         }
         effective_timeout = max(1.0, float(timeout_seconds or self.provider.timeout_seconds))
-        deadline = self.monotonic() + effective_timeout
-        read_timeout = max(1.0, min(effective_timeout, 20.0 if stream else 45.0))
+        started_at = self.monotonic()
+        deadline = started_at + effective_timeout
+        first_token_deadline = (
+            started_at + min(effective_timeout, max(1.0, float(first_token_timeout_seconds)))
+            if first_token_timeout_seconds
+            else deadline
+        )
+        idle_limit = max(1.0, float(idle_timeout_seconds)) if idle_timeout_seconds else None
+        last_activity = started_at
+        if stream and first_token_timeout_seconds:
+            read_timeout = max(1.0, min(effective_timeout, float(first_token_timeout_seconds) + 2.0, 20.0))
+        else:
+            read_timeout = max(1.0, min(effective_timeout, 20.0 if stream else 45.0))
         with httpx.Client(
             transport=self.transport,
             timeout=httpx.Timeout(
@@ -240,10 +253,21 @@ class OpenAICompatibleClient:
                     finish_reason = "stop"
                     try:
                         for line in response.iter_lines():
-                            # Enforce total stream deadline so SSE keepalives cannot stall past Vercel limits.
-                            if self.monotonic() >= deadline:
+                            # Enforce total deadline plus faster first-token/idle cutoffs so silent keepalives abort quickly without killing active streams.
+                            now = self.monotonic()
+                            if now >= deadline:
                                 raise httpx.ReadTimeout(
                                     "Provider stream exceeded wall-clock deadline",
+                                    request=response.request,
+                                )
+                            if not content and now >= first_token_deadline:
+                                raise httpx.ReadTimeout(
+                                    "Provider stream exceeded first-token deadline",
+                                    request=response.request,
+                                )
+                            if content and idle_limit is not None and (now - last_activity) >= idle_limit:
+                                raise httpx.ReadTimeout(
+                                    "Provider stream stalled between chunks",
                                     request=response.request,
                                 )
                             if not line.startswith("data:"):
@@ -271,11 +295,18 @@ class OpenAICompatibleClient:
                             delta = choice.get("delta", {}).get("content", "")
                             if delta:
                                 content.append(delta)
+                                last_activity = self.monotonic()
                             if choice.get("finish_reason"):
                                 finish_reason = choice["finish_reason"]
-                            if self.monotonic() >= deadline:
+                            end_now = self.monotonic()
+                            if end_now >= deadline:
                                 raise httpx.ReadTimeout(
                                     "Provider stream exceeded wall-clock deadline",
+                                    request=response.request,
+                                )
+                            if not content and end_now >= first_token_deadline:
+                                raise httpx.ReadTimeout(
+                                    "Provider stream exceeded first-token deadline",
                                     request=response.request,
                                 )
                     except (json.JSONDecodeError, IndexError, TypeError) as exc:
@@ -340,6 +371,14 @@ def normalize_structured_output(model, value):
                 "overview": ("summary",),
                 "practice_questions": ("practiceQuestions",),
             },
+            "SearchBrief": {
+                "title": ("topic", "subject", "heading", "name", "query"),
+                "overview": ("summary", "introduction"),
+            },
+            "BriefSection": {
+                "heading": ("title", "name", "section"),
+                "points": ("items", "bullets"),
+            },
         }.get(model.__name__, {}),
     }
     normalized = {}
@@ -355,6 +394,11 @@ def normalize_structured_output(model, value):
         if key is None:
             continue
         field_value = value[key]
+        if model.__name__ == "SearchBrief" and name == "title" and isinstance(field_value, str):
+            trimmed = " ".join(field_value.split())
+            if len(trimmed) > 160:
+                trimmed = trimmed[:157].rstrip() + "..."
+            field_value = trimmed
         if name == "source_ids" and isinstance(field_value, str):
             field_value = [field_value]
         elif model.__name__ == "QuizQuestion" and name == "correct" and isinstance(field_value, str):
@@ -389,6 +433,7 @@ class Gateway:
         self.model_checks = {}
         self._numes_models_cache = {}
         self._response_format_overrides = {}
+        self._stream_budget = threading.local()
         self.problem = ""
         self.freellmapi_diagnostic = {
             "status": "disabled",
@@ -1000,6 +1045,7 @@ class Gateway:
                 "max_price": {"prompt": 0, "completion": 0, "request": 0},
                 "allow_fallbacks": False,
             }
+        stream_limits = getattr(self._stream_budget, "current", None) or {}
         return OpenAICompatibleClient(provider, self.transport).complete(
             messages,
             temperature=0.2,
@@ -1008,6 +1054,8 @@ class Gateway:
             extra_payload=extra_payload,
             timeout_seconds=timeout_seconds,
             stream=provider.name in {"freellmapi", "numes"},
+            first_token_timeout_seconds=stream_limits.get("first_token_timeout_seconds"),
+            idle_timeout_seconds=stream_limits.get("idle_timeout_seconds"),
         )
 
     def check_model(self, provider, timeout_seconds=None):
@@ -1049,10 +1097,12 @@ class Gateway:
         retry = []
         invalid_output = False
         started = self.clock()
-        # Reserve headroom inside Vercel's 60s function limit so fallbacks and saves complete in time.
-        deadline = started + min(42, self.settings.ai_request_timeout_seconds)
+        # Reserve headroom inside Vercel's 60s function limit while letting active streams finish cleanly.
+        deadline = started + min(45, self.settings.ai_request_timeout_seconds)
         providers = [p for p in self.providers if not check or check(p.name)]
-        attempt_cap_setting = float(getattr(self.settings, "ai_attempt_timeout_seconds", 18))
+        attempt_cap_setting = float(getattr(self.settings, "ai_attempt_timeout_seconds", 24))
+        first_token_cap_setting = float(getattr(self.settings, "ai_first_token_timeout_seconds", 12))
+        stream_idle_setting = float(getattr(self.settings, "ai_stream_idle_timeout_seconds", 12))
 
         def remaining_seconds():
             return deadline - self.clock()
@@ -1093,13 +1143,34 @@ class Gateway:
                         attempt,
                     )
                     return None
-                per_call_cap = min(
-                    float(target_provider.timeout_seconds),
-                    attempt_cap_setting if has_more_candidates else float(target_provider.timeout_seconds),
-                    remaining,
-                )
+                is_stream_provider = target_provider.name in {"freellmapi", "numes"}
+                if is_stream_provider:
+                    # Streaming callers use first-token timeout for stall protection, so active streams get full remaining budget.
+                    per_call_cap = min(float(target_provider.timeout_seconds), remaining)
+                    first_token_limit = (
+                        (min(8.0, first_token_cap_setting) if target_provider.name == "numes" and target_provider.model != self.settings.numes_model else first_token_cap_setting)
+                        if has_more_candidates
+                        else None
+                    )
+                    idle_limit = stream_idle_setting if has_more_candidates else None
+                else:
+                    per_call_cap = min(
+                        float(target_provider.timeout_seconds),
+                        attempt_cap_setting if has_more_candidates else float(target_provider.timeout_seconds),
+                        remaining,
+                    )
+                    first_token_limit = None
+                    idle_limit = None
                 timeout_arg = max(1, int(round(per_call_cap)))
                 attempt_started = self.clock()
+                self._stream_budget.current = (
+                    {
+                        "first_token_timeout_seconds": first_token_limit,
+                        "idle_timeout_seconds": idle_limit,
+                    }
+                    if is_stream_provider
+                    else None
+                )
                 try:
                     response = self.request(
                         target_provider,
@@ -1147,6 +1218,8 @@ class Gateway:
                     if response.status_code not in (408, 429, 500, 502, 503, 504):
                         return response
                     failure_category = "rate_limit" if response.status_code == 429 else "timeout"
+                finally:
+                    self._stream_budget.current = None
                 attempt_elapsed = max(0.0, self.clock() - attempt_started)
                 has_retry_after = response is not None and "retry-after" in response.headers
                 retry_after = self.retry_seconds(response) if has_retry_after else 60

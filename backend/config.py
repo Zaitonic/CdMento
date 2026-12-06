@@ -57,7 +57,9 @@ class Settings(BaseSettings):
     ai_provider_order: str = ""
     ai_max_failover_attempts: int = Field(default=10, ge=1, le=100)
     ai_request_timeout_seconds: int = Field(default=60, ge=5, le=60)
-    ai_attempt_timeout_seconds: int = Field(default=18, ge=5, le=45)
+    ai_attempt_timeout_seconds: int = Field(default=24, ge=5, le=45)
+    ai_first_token_timeout_seconds: int = Field(default=12, ge=3, le=45)
+    ai_stream_idle_timeout_seconds: int = Field(default=12, ge=3, le=45)
     semantic_scholar_api_key: str = ""
     serpapi_api_key: str = ""
     serper_api_key: str = ""

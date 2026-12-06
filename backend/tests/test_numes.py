@@ -17,7 +17,7 @@ from backend.providers.gateway import (
     parse_json_object,
 )
 from backend.repository import Repository
-from backend.schemas import CardBatch, ConceptMap, GroundedAnswer, QuizBatch, ReviewerBatch
+from backend.schemas import CardBatch, ConceptMap, GroundedAnswer, QuizBatch, ReviewerBatch, SearchBrief
 from backend.services import Services
 
 
@@ -101,7 +101,7 @@ def test_numes_provider_order_and_streaming_structured_output(tmp_path):
     assert "numes-test-secret" not in json.dumps(gateway.status())
 
 
-def test_numes_bounds_attempt_timeout_when_backups_exist_and_allows_remaining_when_sole(tmp_path, monkeypatch):
+def test_numes_stream_uses_first_token_cutoff_while_allowing_active_streams_full_budget(tmp_path, monkeypatch):
     cfg = settings(
         tmp_path,
         groq_api_key="groq-test-secret",
@@ -109,10 +109,13 @@ def test_numes_bounds_attempt_timeout_when_backups_exist_and_allows_remaining_wh
         openrouter_model="example/model:free",
     )
     gateway = Gateway(cfg, Repository(tmp_path))
-    timeouts = {}
+    recorded = {}
 
     def respond(provider, instructions, prompt, schema, max_tokens, timeout_seconds):
-        timeouts[provider.name] = timeout_seconds
+        recorded[provider.name] = (
+            timeout_seconds,
+            dict(getattr(gateway._stream_budget, "current", None) or {}),
+        )
         return httpx.Response(
             200,
             json={
@@ -129,19 +132,35 @@ def test_numes_bounds_attempt_timeout_when_backups_exist_and_allows_remaining_wh
     result = gateway.complete(GroundedAnswer, "Return JSON", "Explain variables.")
 
     assert result["_ai"]["provider"] == "numes"
-    assert timeouts["numes"] == 18
+    assert recorded["numes"][0] == 45
+    assert recorded["numes"][1]["first_token_timeout_seconds"] == 12
+    assert recorded["numes"][1]["idle_timeout_seconds"] == 12
 
     sole_cfg = settings(tmp_path, numes_fallback_models="", numes_discover_free_models=False)
     sole_gateway = Gateway(sole_cfg, Repository(tmp_path))
-    sole_timeouts = {}
+    sole_recorded = {}
 
     def sole_respond(provider, instructions, prompt, schema, max_tokens, timeout_seconds):
-        sole_timeouts[provider.name] = timeout_seconds
-        return respond(provider, instructions, prompt, schema, max_tokens, timeout_seconds)
+        sole_recorded[provider.name] = (
+            timeout_seconds,
+            dict(getattr(sole_gateway._stream_budget, "current", None) or {}),
+        )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps(valid_answer())},
+                    }
+                ]
+            },
+        )
 
     monkeypatch.setattr(sole_gateway, "request", sole_respond)
     sole_gateway.complete(GroundedAnswer, "Return JSON", "Explain variables.")
-    assert sole_timeouts["numes"] == 42
+    assert sole_recorded["numes"][0] == 45
+    assert sole_recorded["numes"][1]["first_token_timeout_seconds"] is None
 
 
 def test_free_numes_model_does_not_require_global_provider_confirmation(tmp_path):
@@ -805,3 +824,93 @@ def test_admin_system_stats_reports_active_numes_provider_and_model(tmp_path):
     data = resp.json()
     assert data["ai_provider"] == "Numes AI"
     assert data["ai_model"] == "deepseek/deepseek-v4.1-flash:free"
+
+
+def test_numes_silent_keepalive_aborts_early_at_first_token_deadline():
+    provider = Provider(
+        "numes",
+        "amazon/ergo-1.0:free",
+        "numes-test-secret",
+        100,
+        "https://api.numes.ai/api/v1",
+        timeout_seconds=45,
+    )
+    ticks = iter([0.0, 5.0, 11.0, 12.5])
+
+    def keepalive_handler(request):
+        body = b": keepalive\n\n: keepalive\n\n: keepalive\n\ndata: [DONE]\n\n"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+
+    client = OpenAICompatibleClient(
+        provider,
+        httpx.MockTransport(keepalive_handler),
+        monotonic=lambda: next(ticks),
+    )
+    with pytest.raises(httpx.ReadTimeout, match="first-token deadline"):
+        client.complete(
+            [{"role": "user", "content": "hi"}],
+            timeout_seconds=45,
+            stream=True,
+            first_token_timeout_seconds=12,
+        )
+
+
+def test_numes_active_stream_completes_past_first_token_timeout_without_cancelling():
+    provider = Provider(
+        "numes",
+        "deepseek/deepseek-v4.1-flash:free",
+        "numes-test-secret",
+        100,
+        "https://api.numes.ai/api/v1",
+        timeout_seconds=45,
+    )
+    # Chunk #1 arrives at 4s (< 12s first-token timeout), chunk #2 at 19s (> 12s, < 45s budget, < 12s idle).
+    ticks = iter([0.0, 4.0, 4.1, 4.2, 8.0, 13.0, 13.1, 13.2, 18.0, 22.0, 22.1, 22.2])
+
+    def slow_active_handler(request):
+        events = [
+            {"choices": [{"delta": {"content": '{"ok":'}, "finish_reason": None}]},
+            {"choices": [{"delta": {"content": " true"}, "finish_reason": None}]},
+            {"choices": [{"delta": {"content": "}"}, "finish_reason": "stop"}]},
+        ]
+        body = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
+
+    client = OpenAICompatibleClient(
+        provider,
+        httpx.MockTransport(slow_active_handler),
+        monotonic=lambda: next(ticks, 22.2),
+    )
+    resp = client.complete(
+        [{"role": "user", "content": "hi"}],
+        timeout_seconds=45,
+        stream=True,
+        first_token_timeout_seconds=12,
+        idle_timeout_seconds=12,
+    )
+    assert resp.status_code == 200
+    assert json.loads(resp.json()["choices"][0]["message"]["content"]) == {"ok": True}
+
+
+def test_search_brief_normalizes_topic_alias_and_long_title():
+    payload = {
+        "topic": "SHA-256 " + ("Cryptographic Hash Study " * 10),
+        "summary": "SHA-256 produces a 256-bit digest.",
+        "overview_evidence_ids": ["ev-1"],
+        "sections": [
+            {
+                "title": "Design",
+                "bullets": [
+                    {
+                        "text": "The studies analyze pipelined SHA-256 hardware cores for embedded applications.",
+                        "evidence_ids": ["ev-1"],
+                    }
+                ],
+            }
+        ],
+    }
+    normalized = normalize_structured_output(SearchBrief, payload)
+    validated = SearchBrief.model_validate(normalized)
+    assert len(validated.title) <= 160
+    assert validated.overview == "SHA-256 produces a 256-bit digest."
+    assert validated.sections[0].heading == "Design"
