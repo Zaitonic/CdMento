@@ -16,68 +16,82 @@ def extract(
     if extension == "pdf":
         if not data.lstrip().startswith(b"%PDF-"):
             raise ValueError("This file is not a valid PDF.")
-        reader = PdfReader(io.BytesIO(data))
-        if reader.is_encrypted and not reader.decrypt(""):
-            raise ValueError("Remove the PDF password before uploading.")
-        if len(reader.pages) > 1000:
-            raise ValueError("PDFs may contain at most 1,000 pages.")
-        ocr_attempts = 0
-        for page_number, page in enumerate(reader.pages, 1):
-            native_text = page.extract_text() or ""
-            section = {"page": page_number, "text": native_text}
-            resources = page.get("/Resources") or {}
-            if hasattr(resources, "get_object"):
-                resources = resources.get_object()
-            xobjects = resources.get("/XObject", {})
-            if hasattr(xobjects, "get_object"):
-                xobjects = xobjects.get_object()
-            has_images = any(
-                obj.get_object().get("/Subtype") == "/Image"
-                for obj in xobjects.values()
-            )
-            needs_ocr = not native_text.strip() or (
-                len(native_text.strip()) < 40 and has_images
-            )
-            if ocr and needs_ocr and ocr_attempts < max_ocr_pages:
-                ocr_attempts += 1
-                if on_progress:
-                    on_progress(page_number, len(reader.pages), "ocr")
-                try:
-                    from .ocr import read_page
-
-                    recognized, confidence = read_page(data, page_number)
-                    if len(recognized.strip()) > len(native_text.strip()):
-                        section.update(
-                            text=recognized, ocr=True, ocr_confidence=confidence
-                        )
-                except (ImportError, RuntimeError, ValueError, OSError):
-                    section["ocr_error"] = (
-                        "Local OCR could not read this page. Try a clearer scan or paste its text."
-                    )
-            elif ocr and needs_ocr:
-                section["ocr_error"] = (
-                    "Automatic OCR page limit reached. Split this PDF into smaller chapters."
+        try:
+            reader = PdfReader(io.BytesIO(data))
+            if reader.is_encrypted and not reader.decrypt(""):
+                raise ValueError("Remove the PDF password before uploading.")
+            if len(reader.pages) > 1000:
+                raise ValueError("PDFs may contain at most 1,000 pages.")
+            ocr_attempts = 0
+            for page_number, page in enumerate(reader.pages, 1):
+                native_text = page.extract_text() or ""
+                section = {"page": page_number, "text": native_text}
+                resources = page.get("/Resources") or {}
+                if hasattr(resources, "get_object"):
+                    resources = resources.get_object()
+                xobjects = resources.get("/XObject", {})
+                if hasattr(xobjects, "get_object"):
+                    xobjects = xobjects.get_object()
+                has_images = any(
+                    obj.get_object().get("/Subtype") == "/Image"
+                    for obj in xobjects.values()
                 )
-            sections.append(section)
+                needs_ocr = not native_text.strip() or (
+                    len(native_text.strip()) < 40 and has_images
+                )
+                if ocr and needs_ocr and ocr_attempts < max_ocr_pages:
+                    ocr_attempts += 1
+                    if on_progress:
+                        on_progress(page_number, len(reader.pages), "ocr")
+                    try:
+                        from .ocr import read_page
+
+                        recognized, confidence = read_page(data, page_number)
+                        if len(recognized.strip()) > len(native_text.strip()):
+                            section.update(
+                                text=recognized, ocr=True, ocr_confidence=confidence
+                            )
+                    except (ImportError, RuntimeError, ValueError, OSError):
+                        section["ocr_error"] = (
+                            "Local OCR could not read this page. Try a clearer scan or paste its text."
+                        )
+                elif ocr and needs_ocr:
+                    section["ocr_error"] = (
+                        "Automatic OCR page limit reached. Split this PDF into smaller chapters."
+                    )
+                sections.append(section)
+        except (ValueError, NeedsOCR):
+            raise
+        except Exception as error:
+            raise ValueError(
+                "This PDF could not be read. Check that the file is not corrupt and try again."
+            ) from error
     elif extension == "docx":
         if not zipfile.is_zipfile(io.BytesIO(data)):
             raise ValueError("This file is not a valid DOCX.")
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            if sum(item.file_size for item in archive.infolist()) > 50 * 1024 * 1024:
-                raise ValueError("This DOCX expands beyond the processing limit.")
-            if "word/document.xml" not in archive.namelist():
-                raise ValueError("This ZIP file is not a Word document.")
-        document = Document(io.BytesIO(data))
-        # iter_inner_content preserves paragraph/table order.
-        for index, block in enumerate(document.iter_inner_content(), 1):
-            text = (
-                block.text
-                if hasattr(block, "text")
-                else "\n".join(
-                    " | ".join(cell.text for cell in row.cells) for row in block.rows
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                if sum(item.file_size for item in archive.infolist()) > 50 * 1024 * 1024:
+                    raise ValueError("This DOCX expands beyond the processing limit.")
+                if "word/document.xml" not in archive.namelist():
+                    raise ValueError("This ZIP file is not a Word document.")
+            document = Document(io.BytesIO(data))
+            # iter_inner_content preserves paragraph/table order.
+            for index, block in enumerate(document.iter_inner_content(), 1):
+                text = (
+                    block.text
+                    if hasattr(block, "text")
+                    else "\n".join(
+                        " | ".join(cell.text for cell in row.cells) for row in block.rows
+                    )
                 )
-            )
-            sections.append({"section": index, "text": text})
+                sections.append({"section": index, "text": text})
+        except ValueError:
+            raise
+        except Exception as error:
+            raise ValueError(
+                "This DOCX file could not be read. Check that it is a valid Word document."
+            ) from error
     else:
         if b"\x00" in data[:4096] and not data.startswith((b"\xff\xfe", b"\xfe\xff")):
             raise ValueError("Upload a text document, not a binary file.")

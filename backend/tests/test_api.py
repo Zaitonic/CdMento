@@ -1473,3 +1473,62 @@ def test_vercel_chunked_upload_succeeds_across_invocations_with_repository_stora
         assert complete.status_code == 202
         sid = complete.json()["source"]["id"]
         assert c1.get(f"/api/v1/sources/{sid}/file").content == content
+
+
+def test_vercel_small_pdf_docx_txt_and_corrupt_documents_return_json(
+    monkeypatch, tmp_path
+):
+    from docx import Document
+
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.delenv("FIREBASE_STORAGE_BUCKET", raising=False)
+    monkeypatch.delenv("BLOB_READ_WRITE_TOKEN", raising=False)
+    config = Settings(
+        _env_file=None,
+        data_dir=tmp_path,
+        worker_enabled=False,
+        auth_mode="local",
+        data_backend="sqlite",
+    )
+    repo = Repository(tmp_path)
+    services = Services(config, repo, FileStorage(tmp_path, repository=repo), FakeAI())
+    app = create_app(config=config, services=services)
+    app.dependency_overrides[user] = lambda: "alice"
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    pdf_buf = io.BytesIO()
+    writer.write(pdf_buf)
+    doc = Document()
+    doc.add_paragraph("DOCX content on Vercel")
+    docx_buf = io.BytesIO()
+    doc.save(docx_buf)
+
+    with TestClient(app) as client:
+        nid = client.post("/api/v1/notebooks", json={"name": "Formats"}).json()["id"]
+        for name, body, ctype in [
+            ("small.txt", b"Plain text notes", "text/plain"),
+            ("small.pdf", pdf_buf.getvalue(), "application/pdf"),
+            (
+                "small.docx",
+                docx_buf.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ),
+        ]:
+            res = client.post(
+                f"/api/v1/notebooks/{nid}/sources",
+                files={"file": (name, body, ctype)},
+            )
+            assert res.status_code == 202
+            assert res.headers["content-type"].startswith("application/json")
+            assert not (tmp_path / "uploads").exists()
+
+        corrupt = client.post(
+            f"/api/v1/notebooks/{nid}/sources",
+            files={"file": ("broken.pdf", b"%PDF-1.7\ncorrupt", "application/pdf")},
+        )
+        assert corrupt.status_code == 202
+        job = client.get(f"/api/v1/jobs/{corrupt.json()['job_id']}")
+        assert job.status_code == 200
+        assert job.json()["status"] == "failed"
+        assert "could not be read" in job.json()["error"]

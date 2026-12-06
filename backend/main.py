@@ -1799,10 +1799,23 @@ def create_app(config=None, services=None):
             ),
             None,
         )
+        def cleanup_parts():
+            for part_key in keys:
+                try:
+                    service.storage.delete(part_key)
+                except Exception:
+                    logging.getLogger("cdmento").warning(
+                        "Failed to remove temporary upload part %s", part_key
+                    )
+            try:
+                repo.delete(owner, "upload_sessions", upload_id)
+            except Exception:
+                logging.getLogger("cdmento").warning(
+                    "Failed to remove upload session %s", upload_id
+                )
+
         if existing:
-            for key in keys:
-                service.storage.delete(key)
-            repo.delete(owner, "upload_sessions", upload_id)
+            cleanup_parts()
             return {"source": public_source(existing), "duplicate": True}
         sid = identifier()
         extension = session["type"]
@@ -1832,9 +1845,7 @@ def create_app(config=None, services=None):
             },
         )
         job = service.enqueue(owner, "ingest", notebook=nid, source_id=sid)
-        for part_key in keys:
-            service.storage.delete(part_key)
-        repo.delete(owner, "upload_sessions", upload_id)
+        cleanup_parts()
         return {"source": public_source(source), "job_id": job["id"]}
 
     @app.delete("/api/v1/notebooks/{nid}/sources/upload-sessions/{upload_id}", status_code=204)
