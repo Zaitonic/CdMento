@@ -163,9 +163,13 @@ def check_admin(request: Request, owner: Owner):
 AdminOwner = Annotated[str, Depends(check_admin)]
 
 
+def _is_vercel_env():
+    return os.getenv("VERCEL") == "1" or bool(os.getenv("VERCEL_ENV"))
+
+
 def client_ip(request: Request):
     forwarded = request.headers.get("x-forwarded-for", "")
-    if os.getenv("VERCEL") == "1" and forwarded:
+    if _is_vercel_env() and forwarded:
         for candidate in forwarded.split(","):
             try:
                 return str(ipaddress.ip_address(candidate.strip()))
@@ -1891,7 +1895,7 @@ def create_app(config=None, services=None):
         # Serverless instances have no persistent worker; polling resumes due work.
         # run_job is idempotent: it holds a per-job lease and uses a CAS update,
         # so repeated GETs from caches or retries never start duplicate work.
-        if os.getenv("VERCEL") == "1" and current["status"] in ("queued", "waiting", "processing"):
+        if _is_vercel_env() and current["status"] in ("queued", "waiting", "processing"):
             service.run_job(owner, jid)
         return {k: v for k, v in owned(owner, "jobs", jid).items() if k != "checkpoint"}
 
@@ -1914,7 +1918,7 @@ def create_app(config=None, services=None):
             from .tasks import celery_app
 
             celery_app.send_task("cdmento.run_job", args=[owner, jid])
-        elif os.getenv("VERCEL") == "1":
+        elif _is_vercel_env():
             service.run_job(owner, jid)
             job = owned(owner, "jobs", jid)
         return job
@@ -3055,12 +3059,28 @@ def create_app(config=None, services=None):
     @app.get("/api/v1/admin/system_stats")
     def admin_system_stats(admin: AdminOwner):
         import platform
+
+        provider_labels = {
+            "numes": "Numes AI",
+            "cloudflare": "Cloudflare Workers AI",
+            "freellmapi": "FreeLLMAPI",
+            "groq": "Groq",
+            "openrouter": "OpenRouter",
+            "gemini": "Google Gemini",
+            "cerebras": "Cerebras",
+            "nvidia": "NVIDIA NIM",
+        }
+        ai_status = service.ai.status()
+        primary = (ai_status.get("providers") or [{}])[0] if ai_status.get("configured") else {}
+        primary_key = primary.get("name") or ai_status.get("primary_provider") or ""
+        ai_provider = provider_labels.get(primary_key, primary_key or "Not configured")
+        ai_model = primary.get("model") or ""
         return {
             "auth_mode": service.settings.auth_mode,
             "data_backend": service.settings.data_backend,
             "ai_enabled": service.settings.ai_enabled,
-            "ai_provider": "Cloudflare Workers AI",
-            "ai_model": service.settings.cloudflare_model,
+            "ai_provider": ai_provider,
+            "ai_model": ai_model,
             "ocr_enabled": service.settings.ocr_enabled,
             "python_version": platform.python_version(),
             "platform": platform.platform(),

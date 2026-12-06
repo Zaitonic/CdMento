@@ -3,9 +3,19 @@ import json
 import httpx
 import pytest
 
+from fastapi.testclient import TestClient
+
 from backend.config import Settings
-from backend.ai import AIService
-from backend.providers.gateway import AIUnavailable, Gateway, normalize_structured_output, parse_json_object
+from backend.ai import AIService, PROMPT_REVISION, SYSTEM
+from backend.main import create_app
+from backend.providers.gateway import (
+    AIUnavailable,
+    Gateway,
+    OpenAICompatibleClient,
+    Provider,
+    normalize_structured_output,
+    parse_json_object,
+)
 from backend.repository import Repository
 from backend.schemas import CardBatch, ConceptMap, GroundedAnswer, QuizBatch, ReviewerBatch
 from backend.services import Services
@@ -84,12 +94,14 @@ def test_numes_provider_order_and_streaming_structured_output(tmp_path):
     assert calls[0].headers["Authorization"] == "Bearer numes-test-secret"
     assert payload["stream"] is True
     assert payload["response_format"]["type"] == "json_schema"
+    assert payload["reasoning"] == {"effort": "none", "exclude": True}
     assert payload["model"] == "deepseek/deepseek-v4.1-flash:free"
+    assert len(calls[0].headers["x-request-id"]) == 32
     assert "numes-test-secret" not in json.dumps(result)
     assert "numes-test-secret" not in json.dumps(gateway.status())
 
 
-def test_numes_gets_full_attempt_timeout_before_backup_providers(tmp_path, monkeypatch):
+def test_numes_bounds_attempt_timeout_when_backups_exist_and_allows_remaining_when_sole(tmp_path, monkeypatch):
     cfg = settings(
         tmp_path,
         groq_api_key="groq-test-secret",
@@ -117,7 +129,19 @@ def test_numes_gets_full_attempt_timeout_before_backup_providers(tmp_path, monke
     result = gateway.complete(GroundedAnswer, "Return JSON", "Explain variables.")
 
     assert result["_ai"]["provider"] == "numes"
-    assert timeouts["numes"] == 45
+    assert timeouts["numes"] == 18
+
+    sole_cfg = settings(tmp_path, numes_fallback_models="", numes_discover_free_models=False)
+    sole_gateway = Gateway(sole_cfg, Repository(tmp_path))
+    sole_timeouts = {}
+
+    def sole_respond(provider, instructions, prompt, schema, max_tokens, timeout_seconds):
+        sole_timeouts[provider.name] = timeout_seconds
+        return respond(provider, instructions, prompt, schema, max_tokens, timeout_seconds)
+
+    monkeypatch.setattr(sole_gateway, "request", sole_respond)
+    sole_gateway.complete(GroundedAnswer, "Return JSON", "Explain variables.")
+    assert sole_timeouts["numes"] == 42
 
 
 def test_free_numes_model_does_not_require_global_provider_confirmation(tmp_path):
@@ -208,7 +232,12 @@ def test_failed_source_grounding_repair_fails_over_without_accepting_unknown_ids
         return stream_response(json.dumps({**valid_answer(), "source_ids": ["invented"]}))
 
     gateway = Gateway(
-        settings(tmp_path, groq_api_key="groq-test-secret"),
+        settings(
+            tmp_path,
+            groq_api_key="groq-test-secret",
+            numes_fallback_models="",
+            numes_discover_free_models=False,
+        ),
         Repository(tmp_path),
         httpx.MockTransport(handler),
     )
@@ -292,7 +321,12 @@ def test_numes_provider_failures_fall_back_to_groq(tmp_path, failure, caplog):
             },
         )
 
-    cfg = settings(tmp_path, groq_api_key="groq-test-secret")
+    cfg = settings(
+        tmp_path,
+        groq_api_key="groq-test-secret",
+        numes_fallback_models="",
+        numes_discover_free_models=False,
+    )
     gateway = Gateway(cfg, Repository(tmp_path), httpx.MockTransport(handler))
     result = gateway.complete(GroundedAnswer, "Return JSON", "Explain variables.")
 
@@ -322,6 +356,8 @@ def test_failover_continues_after_first_backup_fails(tmp_path):
         groq_api_key="groq-test-secret",
         openrouter_api_key="openrouter-test-secret",
         openrouter_model="example/model:free",
+        numes_fallback_models="",
+        numes_discover_free_models=False,
     )
     gateway = Gateway(cfg, Repository(tmp_path), httpx.MockTransport(handler))
 
@@ -360,6 +396,8 @@ def test_all_configured_providers_are_tried_even_above_attempt_setting(tmp_path)
         tmp_path,
         ai_max_failover_attempts=1,
         extra_ai_providers_json=json.dumps(extras),
+        numes_fallback_models="",
+        numes_discover_free_models=False,
     )
     gateway = Gateway(cfg, Repository(tmp_path), httpx.MockTransport(handler))
 
@@ -386,6 +424,8 @@ def test_all_providers_fail_before_capacity_wait_is_returned(tmp_path):
         groq_api_key="groq-test-secret",
         openrouter_api_key="openrouter-test-secret",
         openrouter_model="example/model:free",
+        numes_fallback_models="",
+        numes_discover_free_models=False,
     )
     gateway = Gateway(cfg, Repository(tmp_path), httpx.MockTransport(handler))
 
@@ -541,3 +581,227 @@ def test_generation_cache_key_changes_with_numes_configuration(tmp_path):
     second_service = Services(second, second_repo, object(), AIService(second, second_repo))
 
     assert first_service.cache_key(request, sources) != second_service.cache_key(request, sources)
+
+
+@pytest.mark.parametrize("failure_mode", ["429_overloaded", "500", "502", "503", "504", "408", "timeout"])
+def test_numes_failures_fall_back_to_amazon_ergo_free_before_external_backups(tmp_path, failure_mode):
+    attempted_models = []
+    request_ids = []
+
+    def handler(request):
+        request_ids.append(request.headers.get("x-request-id"))
+        if request.url.host == "api.groq.com":
+            pytest.fail("External backup provider should not run when amazon/ergo-1.0:free succeeds")
+        payload = json.loads(request.content)
+        attempted_models.append(payload["model"])
+        if payload["model"] == "deepseek/deepseek-v4.1-flash:free":
+            assert payload["reasoning"] == {"effort": "none", "exclude": True}
+            if failure_mode == "timeout":
+                raise httpx.ReadTimeout("upstream stall", request=request)
+            if failure_mode == "429_overloaded":
+                return httpx.Response(
+                    429,
+                    json={
+                        "error": {
+                            "code": 429,
+                            "message": "provider capacity is exhausted",
+                            "metadata": {"error_type": "provider_overloaded"},
+                        }
+                    },
+                )
+            return httpx.Response(int(failure_mode), headers={"Retry-After": "1"})
+        assert payload["model"] == "amazon/ergo-1.0:free"
+        assert "reasoning" not in payload
+        assert payload["response_format"] == {"type": "json_object"}
+        return stream_response(json.dumps(valid_answer()))
+
+    gateway = Gateway(
+        settings(tmp_path, groq_api_key="groq-test-secret"),
+        Repository(tmp_path),
+        httpx.MockTransport(handler),
+        clock=lambda: 1000.0,
+    )
+    result = gateway.complete(GroundedAnswer, "Return JSON", "Explain variables.")
+
+    assert result["_ai"] == {"provider": "numes", "model": "amazon/ergo-1.0:free"}
+    assert "amazon/ergo-1.0:free" in attempted_models
+    if failure_mode == "429_overloaded":
+        # Capacity exhaustion immediately skips redundant retry on the same overloaded model.
+        assert attempted_models == ["deepseek/deepseek-v4.1-flash:free", "amazon/ergo-1.0:free"]
+    else:
+        assert attempted_models == [
+            "deepseek/deepseek-v4.1-flash:free",
+            "deepseek/deepseek-v4.1-flash:free",
+            "amazon/ergo-1.0:free",
+        ]
+    assert len(set(request_ids)) == len(request_ids)
+    assert gateway.status()["state"] == "ready"
+
+    # Follow-up request inside per-model cooldown routes directly to healthy Ergo without wasting a call.
+    attempted_models.clear()
+    second = gateway.complete(GroundedAnswer, "Return JSON", "Explain variables again.")
+    assert second["_ai"] == {"provider": "numes", "model": "amazon/ergo-1.0:free"}
+    assert attempted_models == ["amazon/ergo-1.0:free"]
+
+
+def test_numes_dynamically_discovers_sorted_free_models_and_skips_paid_or_nontext(tmp_path):
+    attempted_models = []
+    catalog_requests = []
+
+    def handler(request):
+        if request.url.path.endswith("/models"):
+            catalog_requests.append((dict(request.url.params), request.headers.get("authorization")))
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "openai/gpt-5",
+                            "architecture": {"output_modalities": ["text"]},
+                            "supported_parameters": ["response_format", "structured_outputs"],
+                        },
+                        {
+                            "id": "vision/image-only:free",
+                            "architecture": {"output_modalities": ["image"]},
+                            "supported_parameters": [],
+                        },
+                        {
+                            "id": "qwen/qwen-3-free:free",
+                            "architecture": {"output_modalities": ["text"]},
+                            "supported_parameters": ["response_format", "structured_outputs"],
+                        },
+                    ]
+                },
+            )
+        payload = json.loads(request.content)
+        attempted_models.append(payload["model"])
+        if payload["model"] in {"deepseek/deepseek-v4.1-flash:free", "amazon/ergo-1.0:free"}:
+            return httpx.Response(503, headers={"Retry-After": "1"})
+        assert payload["model"] == "qwen/qwen-3-free:free"
+        assert payload["response_format"]["type"] == "json_schema"
+        return stream_response(json.dumps(valid_answer()))
+
+    gateway = Gateway(
+        settings(tmp_path),
+        Repository(tmp_path),
+        httpx.MockTransport(handler),
+        clock=lambda: 2000.0,
+    )
+    result = gateway.complete(GroundedAnswer, "Return JSON", "Explain variables.")
+
+    assert result["_ai"] == {"provider": "numes", "model": "qwen/qwen-3-free:free"}
+    assert "openai/gpt-5" not in attempted_models
+    assert "vision/image-only:free" not in attempted_models
+    assert attempted_models[-1] == "qwen/qwen-3-free:free"
+    assert catalog_requests == [
+        (
+            {"output_modalities": "text", "sort": "pricing-low-to-high"},
+            "Bearer numes-test-secret",
+        )
+    ]
+
+
+@pytest.mark.parametrize("envelope_mode", ["sse_inband", "http200_keepalive"])
+def test_numes_error_envelopes_inside_http_200_trigger_fallback(tmp_path, envelope_mode):
+    attempted = []
+
+    def handler(request):
+        payload = json.loads(request.content)
+        attempted.append(payload["model"])
+        if payload["model"] == "deepseek/deepseek-v4.1-flash:free":
+            if envelope_mode == "sse_inband":
+                body = (
+                    'data: {"error":{"code":502,"message":"upstream rejected","metadata":{"error_type":"provider_unavailable"}}}\n\n'
+                    "data: [DONE]\n\n"
+                ).encode()
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+            return httpx.Response(
+                200,
+                json={"error": {"code": 429, "message": "busy", "metadata": {"error_type": "provider_overloaded"}}},
+            )
+        return stream_response(json.dumps(valid_answer()))
+
+    gateway = Gateway(
+        settings(tmp_path),
+        Repository(tmp_path),
+        httpx.MockTransport(handler),
+        clock=lambda: 3000.0,
+    )
+    result = gateway.complete(GroundedAnswer, "Return JSON", "Explain variables.")
+
+    assert result["_ai"] == {"provider": "numes", "model": "amazon/ergo-1.0:free"}
+    assert attempted[-1] == "amazon/ergo-1.0:free"
+
+
+def test_numes_sse_stream_enforces_wall_clock_deadline_on_keepalives():
+    provider = Provider(
+        "numes",
+        "deepseek/deepseek-v4.1-flash:free",
+        "numes-test-secret",
+        100,
+        "https://api.numes.ai/api/v1",
+        timeout_seconds=10,
+    )
+    clock_now = [0.0]
+
+    def fake_monotonic():
+        clock_now[0] += 6.0
+        return clock_now[0]
+
+    def keepalive_handler(request):
+        body = b": keepalive\n\n: keepalive\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"{}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+
+    client = OpenAICompatibleClient(
+        provider,
+        httpx.MockTransport(keepalive_handler),
+        monotonic=fake_monotonic,
+    )
+    with pytest.raises(httpx.ReadTimeout, match="wall-clock deadline"):
+        client.complete([{"role": "user", "content": "hi"}], timeout_seconds=10, stream=True)
+
+
+def test_numes_400_response_format_rejection_downgrades_gracefully(tmp_path):
+    seen_formats = []
+
+    def handler(request):
+        payload = json.loads(request.content)
+        if payload["model"] == "deepseek/deepseek-v4.1-flash:free":
+            return httpx.Response(
+                429,
+                json={"error": {"code": 429, "message": "busy", "metadata": {"error_type": "provider_overloaded"}}},
+            )
+        seen_formats.append(payload.get("response_format"))
+        if payload.get("response_format") is not None:
+            return httpx.Response(400, json={"error": {"code": 400, "message": "response_format unsupported"}})
+        return stream_response(json.dumps(valid_answer()))
+
+    gateway = Gateway(
+        settings(tmp_path),
+        Repository(tmp_path),
+        httpx.MockTransport(handler),
+        clock=lambda: 4000.0,
+    )
+    result = gateway.complete(GroundedAnswer, "Return JSON", "Explain variables.")
+
+    assert result["_ai"] == {"provider": "numes", "model": "amazon/ergo-1.0:free"}
+    assert seen_formats == [{"type": "json_object"}, None]
+
+
+def test_refined_system_prompt_includes_cdmento_identity_and_capabilities():
+    assert PROMPT_REVISION >= 6
+    assert "CdMento" in SYSTEM
+    for phrase in ("flashcards", "quizzes", "mind maps", "MentoSearch", "Output valid JSON only"):
+        assert phrase in SYSTEM
+
+
+def test_admin_system_stats_reports_active_numes_provider_and_model(tmp_path):
+    cfg = settings(tmp_path, auth_mode="local", admin_emails="admin@example.com")
+    app = create_app(config=cfg)
+    app.state.services.repo.put("local-workspace", "profile", {"id": "account", "role": "admin"})
+    client = TestClient(app)
+    resp = client.get("/api/v1/admin/system_stats")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["ai_provider"] == "Numes AI"
+    assert data["ai_model"] == "deepseek/deepseek-v4.1-flash:free"

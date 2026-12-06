@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     numes_api_key: str = ""
     numes_base_url: str = "https://api.numes.ai/api/v1"
     numes_model: str = "deepseek/deepseek-v4.1-flash:free"
+    numes_fallback_models: str = "amazon/ergo-1.0:free"
+    numes_discover_free_models: bool = True
+    numes_models_cache_seconds: int = Field(default=300, ge=10, le=3600)
+    numes_reasoning_effort: str = "none"
     ai_enabled: bool = True
     ai_free_tier_confirmed: bool = False
     groq_api_key: str = ""
@@ -53,6 +57,7 @@ class Settings(BaseSettings):
     ai_provider_order: str = ""
     ai_max_failover_attempts: int = Field(default=10, ge=1, le=100)
     ai_request_timeout_seconds: int = Field(default=60, ge=5, le=60)
+    ai_attempt_timeout_seconds: int = Field(default=18, ge=5, le=45)
     semantic_scholar_api_key: str = ""
     serpapi_api_key: str = ""
     serper_api_key: str = ""

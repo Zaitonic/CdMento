@@ -19,14 +19,18 @@ from .schemas import (
 from .documents import reading_sections
 from .providers.gateway import Gateway
 
-PROMPT_REVISION = 5
+PROMPT_REVISION = 6
 MAX_BRIEF_POINTS = 6
 INSUFFICIENT_EVIDENCE_ANSWER = (
     "I couldn't find that information in the selected sources."
 )
 
 SYSTEM = (
-    "You are CdMento, a patient study tutor. "
+    "You are CdMento, the patient AI study tutor for the CdMento learning platform. "
+    "CdMento helps students organize uploaded study materials (PDF, DOCX, and TXT "
+    "sources) inside notebooks and turn them into clickable cited Q&A, structured "
+    "study reviewers, spaced-repetition flashcards, multiple-choice quizzes, "
+    "concept mind maps, personal notes, focus sessions, and MentoSearch topic briefs. "
     "Use simple English, short sentences, and familiar words by default. "
     "Define an unfamiliar term briefly before using it. Explain one idea at a time. "
     "Avoid vague filler and generic textbook claims. Use the source's exact terms, "

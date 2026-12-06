@@ -48,6 +48,7 @@ class Services:
             not self.settings.worker_enabled
             or self.settings.redis_url
             or os.getenv("VERCEL") == "1"
+            or bool(os.getenv("VERCEL_ENV"))
         ):
             return
         self.worker = threading.Thread(
@@ -264,7 +265,7 @@ class Services:
             )
             job.update(updated)
 
-        vercel_step = os.getenv("VERCEL") == "1"
+        vercel_step = os.getenv("VERCEL") == "1" or bool(os.getenv("VERCEL_ENV"))
         if job["request"]["kind"] == "guide" and hasattr(ai, "reviewer"):
             if vercel_step:
                 result = ai.reviewer(
@@ -449,6 +450,8 @@ class Services:
             "sources": sorted((s["id"], s.get("checksum"), s["name"]) for s in sources),
             "model": [
                 self.settings.numes_model,
+                self.settings.numes_fallback_models,
+                self.settings.numes_reasoning_effort,
                 self.settings.numes_base_url,
                 self.settings.groq_model,
                 self.settings.openrouter_model,

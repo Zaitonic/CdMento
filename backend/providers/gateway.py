@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import get_args
 from urllib.parse import urlsplit
+import uuid
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -109,12 +110,68 @@ class Provider:
     timeout_seconds: int = 45
 
 
+def _extract_error_envelope(payload):
+    """Return (status_code, error_type, error_dict) if payload holds a top-level error object."""
+    if not isinstance(payload, dict):
+        return None, None, None
+    err = payload.get("error")
+    if not isinstance(err, dict):
+        return None, None, None
+    code = err.get("code")
+    meta = err.get("metadata") if isinstance(err.get("metadata"), dict) else {}
+    error_type = meta.get("error_type")
+    if isinstance(code, int) and 400 <= code <= 599:
+        return code, error_type, err
+    return None, error_type, err
+
+
+def _normalize_error_response(response):
+    """Convert HTTP 200 keepalive error envelopes into typed HTTP error responses."""
+    if response.status_code != 200:
+        return response
+    try:
+        data = response.json()
+    except (ValueError, TypeError):
+        return response
+    code, _, _ = _extract_error_envelope(data)
+    if code is not None:
+        return httpx.Response(code, headers=dict(response.headers), content=response.content)
+    return response
+
+
+def _strict_json_schema_format(schema):
+    """Build OpenAI-compatible strict json_schema response_format from a Pydantic schema."""
+    strict_schema = schema.model_json_schema()
+
+    def require_fields(node):
+        if isinstance(node, dict):
+            if node.get("type") == "object" and "properties" in node:
+                node["required"] = list(node["properties"])
+                node["additionalProperties"] = False
+            for child in node.values():
+                require_fields(child)
+        elif isinstance(node, list):
+            for child in node:
+                require_fields(child)
+
+    require_fields(strict_schema)
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": schema.__name__,
+            "strict": True,
+            "schema": strict_schema,
+        },
+    }
+
+
 class OpenAICompatibleClient:
     """Small server-side adapter shared by every /chat/completions provider."""
 
-    def __init__(self, provider, transport=None):
+    def __init__(self, provider, transport=None, monotonic=time.monotonic):
         self.provider = provider
         self.transport = transport
+        self.monotonic = monotonic
 
     def complete(
         self,
@@ -141,13 +198,17 @@ class OpenAICompatibleClient:
         headers = {
             **(self.provider.extra_headers or {}),
             "Authorization": f"Bearer {self.provider.key}",
+            "X-Request-Id": uuid.uuid4().hex,
         }
+        effective_timeout = max(1.0, float(timeout_seconds or self.provider.timeout_seconds))
+        deadline = self.monotonic() + effective_timeout
+        read_timeout = max(1.0, min(effective_timeout, 20.0 if stream else 45.0))
         with httpx.Client(
             transport=self.transport,
             timeout=httpx.Timeout(
-                timeout_seconds or self.provider.timeout_seconds,
-                connect=min(5, timeout_seconds or self.provider.timeout_seconds),
-                read=min(45, timeout_seconds or self.provider.timeout_seconds),
+                effective_timeout,
+                connect=min(5.0, effective_timeout),
+                read=read_timeout,
             ),
             verify=ssl.create_default_context(),
             follow_redirects=False,
@@ -168,15 +229,23 @@ class OpenAICompatibleClient:
                         )
                     content_type = response.headers.get("content-type", "")
                     if "text/event-stream" not in content_type:
-                        return httpx.Response(
-                            response.status_code,
-                            headers=response_headers,
-                            content=response.read(),
+                        return _normalize_error_response(
+                            httpx.Response(
+                                response.status_code,
+                                headers=response_headers,
+                                content=response.read(),
+                            )
                         )
                     content = []
                     finish_reason = "stop"
                     try:
                         for line in response.iter_lines():
+                            # Enforce total stream deadline so SSE keepalives cannot stall past Vercel limits.
+                            if self.monotonic() >= deadline:
+                                raise httpx.ReadTimeout(
+                                    "Provider stream exceeded wall-clock deadline",
+                                    request=response.request,
+                                )
                             if not line.startswith("data:"):
                                 continue
                             event = line[5:].strip()
@@ -184,6 +253,13 @@ class OpenAICompatibleClient:
                                 break
                             chunk = json.loads(event)
                             if chunk.get("error"):
+                                code, _, err_dict = _extract_error_envelope(chunk)
+                                if code is not None and not content:
+                                    return httpx.Response(
+                                        code,
+                                        headers=response_headers,
+                                        json={"error": err_dict},
+                                    )
                                 raise httpx.DecodingError(
                                     "Provider stream returned an error",
                                     request=response.request,
@@ -197,6 +273,11 @@ class OpenAICompatibleClient:
                                 content.append(delta)
                             if choice.get("finish_reason"):
                                 finish_reason = choice["finish_reason"]
+                            if self.monotonic() >= deadline:
+                                raise httpx.ReadTimeout(
+                                    "Provider stream exceeded wall-clock deadline",
+                                    request=response.request,
+                                )
                     except (json.JSONDecodeError, IndexError, TypeError) as exc:
                         raise httpx.DecodingError("Invalid OpenAI-compatible stream", request=response.request) from exc
                     return httpx.Response(
@@ -204,10 +285,12 @@ class OpenAICompatibleClient:
                         headers=response_headers,
                         json={"choices": [{"finish_reason": finish_reason, "message": {"content": "".join(content)}}]},
                     )
-            return client.post(
-                f"{self.provider.base_url}/chat/completions",
-                headers=headers,
-                json=payload,
+            return _normalize_error_response(
+                client.post(
+                    f"{self.provider.base_url}/chat/completions",
+                    headers=headers,
+                    json=payload,
+                )
             )
 
 
@@ -304,6 +387,8 @@ class Gateway:
         self.lock = threading.RLock()
         self.providers = []
         self.model_checks = {}
+        self._numes_models_cache = {}
+        self._response_format_overrides = {}
         self.problem = ""
         self.freellmapi_diagnostic = {
             "status": "disabled",
@@ -710,6 +795,171 @@ class Gateway:
             except (ValueError, TypeError, OverflowError):
                 return 60
 
+    def _model_state_key(self, provider, model):
+        digest = hashlib.sha256(f"{provider.name}:{model}".encode()).hexdigest()[:16]
+        return f"model_{digest}"
+
+    def _model_in_cooldown(self, provider, model):
+        value = self.repo.get(self.OWNER, "providers", self._model_state_key(provider, model)) or {}
+        now = self.clock()
+        retry_at = value.get("retry_at", 0)
+        return retry_at > now and retry_at <= now + 30
+
+    def _cooldown_model(self, provider, model, seconds=25, reason="upstream"):
+        from ..repository import Conflict
+
+        key = self._model_state_key(provider, model)
+        bounded = max(5, min(30, int(seconds)))
+        for _ in range(6):
+            value = self.repo.get(self.OWNER, "providers", key) or {"id": key}
+            try:
+                self.repo.put(
+                    self.OWNER,
+                    "providers",
+                    {
+                        **value,
+                        "id": key,
+                        "retry_at": self.clock() + bounded,
+                        "failure_reason": reason,
+                    },
+                    expected=value.get("revision", 0),
+                )
+                return
+            except Conflict:
+                continue
+
+    def _clear_model_cooldown(self, provider, model):
+        from ..repository import Conflict
+
+        key = self._model_state_key(provider, model)
+        value = self.repo.get(self.OWNER, "providers", key)
+        if not value or not value.get("retry_at"):
+            return
+        for _ in range(6):
+            latest = self.repo.get(self.OWNER, "providers", key)
+            if not latest:
+                return
+            try:
+                self.repo.put(
+                    self.OWNER,
+                    "providers",
+                    {**latest, "retry_at": 0, "failure_reason": None},
+                    expected=latest.get("revision", 0),
+                )
+                return
+            except Conflict:
+                continue
+
+    def _configured_numes_fallback_models(self, primary_model):
+        raw = getattr(self.settings, "numes_fallback_models", "") or ""
+        models = []
+        seen = {primary_model}
+        for part in raw.split(","):
+            model_id = part.strip()
+            if not model_id or model_id in seen:
+                continue
+            # Strictly enforce :free suffix so fallback never touches paid Numes endpoints.
+            if not model_id.endswith(":free"):
+                log.warning("Skipping non-free Numes fallback model candidate")
+                continue
+            seen.add(model_id)
+            models.append(model_id)
+        return models
+
+    def _fetch_numes_catalog(self, provider, timeout_seconds=2.5):
+        if provider.name != "numes":
+            return [], {}
+        cache_key = (provider.base_url, provider.key)
+        now = self.clock()
+        with self.lock:
+            cached = self._numes_models_cache.get(cache_key)
+            if cached and now < cached[0]:
+                return list(cached[1]), dict(cached[2])
+        if not getattr(self.settings, "numes_discover_free_models", True):
+            return [], (dict(cached[2]) if cached else {})
+        client_timeout = max(0.5, min(float(timeout_seconds), 2.5))
+        discovered = []
+        capabilities = {}
+        ttl = 30
+        try:
+            with httpx.Client(
+                transport=self.transport,
+                timeout=httpx.Timeout(client_timeout, connect=min(2.0, client_timeout)),
+                verify=ssl.create_default_context(),
+                follow_redirects=False,
+            ) as client:
+                response = client.get(
+                    f"{provider.base_url}/models",
+                    params={"output_modalities": "text", "sort": "pricing-low-to-high"},
+                    headers={"Authorization": f"Bearer {provider.key}"},
+                )
+            if response.status_code == 200:
+                models = response.json().get("data")
+                if isinstance(models, list):
+                    ttl = getattr(self.settings, "numes_models_cache_seconds", 300)
+                    for item in models:
+                        if not isinstance(item, dict):
+                            continue
+                        model_id = str(item.get("id") or "").strip()
+                        if not model_id.endswith(":free"):
+                            continue
+                        arch = item.get("architecture") or {}
+                        modalities = arch.get("output_modalities") if isinstance(arch, dict) else None
+                        if isinstance(modalities, list) and modalities and "text" not in modalities:
+                            continue
+                        params = set(item.get("supported_parameters") or [])
+                        reasoning = item.get("reasoning") if isinstance(item.get("reasoning"), dict) else None
+                        capabilities[model_id] = {
+                            "supported_parameters": params,
+                            "reasoning": reasoning,
+                        }
+                        if model_id not in discovered:
+                            discovered.append(model_id)
+        except (httpx.HTTPError, ValueError, TypeError):
+            pass
+        with self.lock:
+            self._numes_models_cache[cache_key] = (
+                self.clock() + ttl,
+                list(discovered),
+                dict(capabilities),
+            )
+        return discovered, capabilities
+
+    def _numes_capabilities(self, provider, model):
+        cache_key = (provider.base_url, provider.key)
+        with self.lock:
+            override = self._response_format_overrides.get((provider.name, model))
+            cached = self._numes_models_cache.get(cache_key)
+            caps = cached[2].get(model) if cached else None
+        if override in {"json_schema", "json_object", "none"}:
+            rf_mode = override
+        elif caps is not None:
+            params = caps.get("supported_parameters") or set()
+            rf_mode = "json_schema" if "structured_outputs" in params else "json_object"
+        elif "deepseek" in model.lower() or (
+            model == self.settings.numes_model and "ergo" not in model.lower()
+        ):
+            rf_mode = "json_schema"
+        else:
+            rf_mode = "json_object"
+
+        desired_effort = (getattr(self.settings, "numes_reasoning_effort", "none") or "none").strip().lower()
+        reasoning_payload = None
+        if desired_effort != "default":
+            reasoning_meta = caps.get("reasoning") if caps else None
+            if isinstance(reasoning_meta, dict):
+                supported = [str(item).lower() for item in (reasoning_meta.get("supported_efforts") or [])]
+                effort = next(
+                    (c for c in (desired_effort, "none", "low") if not supported or c in supported),
+                    supported[0] if supported else None,
+                )
+                if effort:
+                    reasoning_payload = {"effort": effort, "exclude": True}
+            elif caps is None and (model.startswith("deepseek/") or "r1" in model.lower()):
+                effort = desired_effort if desired_effort in {"none", "low", "medium", "high"} else "none"
+                reasoning_payload = {"effort": effort, "exclude": True}
+        return rf_mode, reasoning_payload
+
     def request(self, provider, instructions, prompt, schema=None, max_tokens=None, timeout_seconds=None):
         max_tokens = max_tokens or self.settings.ai_max_output_tokens
         deadline = time.monotonic() + timeout_seconds if timeout_seconds else None
@@ -718,29 +968,17 @@ class Gateway:
                 {"role": "user", "content": prompt},
             ]
         response_format = {"type": "json_object"}
-        if provider.name in {"freellmapi", "numes"} and schema is not None:
-            strict_schema = schema.model_json_schema()
-
-            def require_fields(node):
-                if isinstance(node, dict):
-                    if node.get("type") == "object" and "properties" in node:
-                        node["required"] = list(node["properties"])
-                        node["additionalProperties"] = False
-                    for child in node.values():
-                        require_fields(child)
-                elif isinstance(node, list):
-                    for child in node:
-                        require_fields(child)
-
-            require_fields(strict_schema)
-            response_format = {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": schema.__name__,
-                    "strict": True,
-                    "schema": strict_schema,
-                },
-            }
+        extra_payload = {}
+        if provider.name == "numes":
+            rf_mode, reasoning_payload = self._numes_capabilities(provider, provider.model)
+            if reasoning_payload is not None:
+                extra_payload["reasoning"] = reasoning_payload
+            if rf_mode == "none":
+                response_format = None
+            elif rf_mode == "json_schema" and schema is not None:
+                response_format = _strict_json_schema_format(schema)
+        elif provider.name == "freellmapi" and schema is not None:
+            response_format = _strict_json_schema_format(schema)
         if provider.name == "freellmapi":
             model_key = (provider.base_url, provider.model)
             model_check = self.model_checks.get(model_key)
@@ -755,7 +993,6 @@ class Gateway:
                 timeout_seconds = deadline - time.monotonic()
                 if timeout_seconds <= 0:
                     return httpx.Response(408, json={"error": "Provider timeout"})
-        extra_payload = {}
         if provider.name == "groq":
             extra_payload["reasoning_effort"] = "low"
         elif provider.name == "openrouter":
@@ -812,78 +1049,150 @@ class Gateway:
         retry = []
         invalid_output = False
         started = self.clock()
-        deadline = started + min(48, self.settings.ai_request_timeout_seconds)
+        # Reserve headroom inside Vercel's 60s function limit so fallbacks and saves complete in time.
+        deadline = started + min(42, self.settings.ai_request_timeout_seconds)
         providers = [p for p in self.providers if not check or check(p.name)]
+        attempt_cap_setting = float(getattr(self.settings, "ai_attempt_timeout_seconds", 18))
 
         def remaining_seconds():
             return deadline - self.clock()
 
-        def send(provider, request_prompt, category):
-            """One provider call plus at most one short retry for transient failures."""
-            for attempt in range(1, 3):
+        def response_error_info(resp):
+            if resp is None:
+                return None, None
+            try:
+                body = resp.json()
+            except (ValueError, TypeError):
+                return None, None
+            code, err_type, _ = _extract_error_envelope(body)
+            return code, err_type
+
+        def classify_http_failure(resp):
+            if resp is None:
+                return None, "network", 60, False
+            if resp.status_code in (401, 402, 403):
+                failure = "quota" if resp.status_code == 402 else "authentication"
+                return resp.status_code, failure, 300, True
+            if resp.status_code in (408, 429, 500, 502, 503, 504):
+                cooldown = min(60, self.retry_seconds(resp))
+                failure = "quota" if resp.status_code == 429 else "upstream"
+                return resp.status_code, failure, cooldown, False
+            return resp.status_code, "upstream", 300, False
+
+        def send(target_provider, request_prompt, category, has_more_candidates=False):
+            """Smart bounded retry loop: quick retries on fast blips, instant failover on stalls or key errors."""
+            max_attempts = 2
+            downgraded_rf = False
+            for attempt in range(1, max_attempts + 1):
                 remaining = remaining_seconds()
                 if remaining <= 0.5:
                     log.info(
-                        "AI retry telemetry provider=%s attempt=%s category=deadline_cutoff",
-                        provider.name,
+                        "AI retry telemetry provider=%s model=%s attempt=%s category=deadline_cutoff",
+                        target_provider.name,
+                        target_provider.model,
                         attempt,
                     )
                     return None
+                per_call_cap = min(
+                    float(target_provider.timeout_seconds),
+                    attempt_cap_setting if has_more_candidates else float(target_provider.timeout_seconds),
+                    remaining,
+                )
+                timeout_arg = max(1, int(round(per_call_cap)))
+                attempt_started = self.clock()
                 try:
                     response = self.request(
-                        provider,
+                        target_provider,
                         instructions,
                         request_prompt,
                         schema,
                         max_tokens,
-                        timeout_seconds=max(1, min(provider.timeout_seconds, remaining)),
+                        timeout_seconds=timeout_arg,
                     )
                 except httpx.TimeoutException:
                     failure_category = "timeout"
                     response = None
+                    err_type = None
                 except httpx.HTTPError:
                     failure_category = "timeout"
                     response = None
+                    err_type = None
                 else:
+                    response = _normalize_error_response(response)
                     failure_category = category
-                    if response.status_code in (401, 403):
+                    _, err_type = response_error_info(response)
+                    if response.status_code in (401, 402, 403):
                         log.info(
-                            "AI retry telemetry provider=%s attempt=%s category=auth retry=false",
-                            provider.name,
+                            "AI retry telemetry provider=%s model=%s attempt=%s category=auth retry=false",
+                            target_provider.name,
+                            target_provider.model,
                             attempt,
                         )
+                        return response
+                    if (
+                        response.status_code == 400
+                        and target_provider.name == "numes"
+                        and not downgraded_rf
+                    ):
+                        # Automatically downgrade response_format if a Numes model rejects json_schema/json_object.
+                        cur_mode, _ = self._numes_capabilities(target_provider, target_provider.model)
+                        next_mode = "json_object" if cur_mode == "json_schema" else "none" if cur_mode == "json_object" else None
+                        if next_mode:
+                            downgraded_rf = True
+                            with self.lock:
+                                self._response_format_overrides[(target_provider.name, target_provider.model)] = next_mode
+                            continue
+                    if response.status_code == 404:
                         return response
                     if response.status_code not in (408, 429, 500, 502, 503, 504):
                         return response
                     failure_category = "rate_limit" if response.status_code == 429 else "timeout"
-                    retry_after = self.retry_seconds(response)
-                    # Honor Retry-After only when it fits inside the short retry window.
-                    wait = retry_after if retry_after <= 3 else 0.15 * (2 ** (attempt - 1)) + random.uniform(0, 0.1)
-                if attempt == 2 or remaining_seconds() <= 0.5:
+                attempt_elapsed = max(0.0, self.clock() - attempt_started)
+                has_retry_after = response is not None and "retry-after" in response.headers
+                retry_after = self.retry_seconds(response) if has_retry_after else 60
+                overloaded_capacity = (
+                    target_provider.name == "numes"
+                    and response is not None
+                    and response.status_code == 429
+                    and err_type in {"provider_overloaded", "provider_rate_limited", "account_capacity"}
+                )
+                slow_stall = attempt_elapsed >= 4.0
+                if (
+                    attempt == max_attempts
+                    or remaining_seconds() <= 0.5
+                    or (has_more_candidates and (overloaded_capacity or slow_stall))
+                ):
                     log.info(
-                        "AI retry telemetry provider=%s attempt=%s category=%s retry=false",
-                        provider.name,
+                        "AI retry telemetry provider=%s model=%s attempt=%s category=%s retry=false",
+                        target_provider.name,
+                        target_provider.model,
                         attempt,
                         failure_category,
                     )
                     log.warning(
-                        "AI provider %s transient failure category=%s; trying next provider",
-                        provider.name,
+                        "AI provider %s (%s) transient failure category=%s; trying next candidate",
+                        target_provider.name,
+                        target_provider.model,
                         failure_category,
                     )
                     return response
-                if response is None:
-                    wait = 0.15 * (2 ** (attempt - 1)) + random.uniform(0, 0.1)
-                if wait >= remaining_seconds():
+                wait = (
+                    retry_after
+                    if (has_retry_after and retry_after <= 2)
+                    else 0.15 * (2 ** (attempt - 1)) + random.uniform(0, 0.1)
+                )
+                if wait >= remaining_seconds() - 0.5:
                     log.info(
-                        "AI retry telemetry provider=%s attempt=%s category=deadline_cutoff",
-                        provider.name,
+                        "AI retry telemetry provider=%s model=%s attempt=%s category=deadline_cutoff",
+                        target_provider.name,
+                        target_provider.model,
                         attempt,
                     )
                     return response
                 log.info(
-                    "AI retry telemetry provider=%s attempt=%s category=%s retry=true",
-                    provider.name,
+                    "AI retry telemetry provider=%s model=%s attempt=%s category=%s retry=true",
+                    target_provider.name,
+                    target_provider.model,
                     attempt,
                     failure_category,
                 )
@@ -917,100 +1226,61 @@ class Gateway:
             except (ValueError, ValidationError, KeyError, IndexError, TypeError) as error:
                 return None, stage, error
 
-        for p in providers:
-            if remaining_seconds() <= 0.5:
-                break
-            with self.lock:
-                if not self.reserve(p):
-                    value = self.state(p)
-                    invalid_output |= value.get("failure_reason") == "invalid_output"
-                    retry.append(
-                        max(
-                            60,
-                            value.get("retry_at", self.clock() + 3600) - self.clock(),
-                        )
+        def run_candidate(target_provider, has_more_candidates):
+            """Execute send + single structured-output repair for one provider/model candidate."""
+            nonlocal invalid_output
+            response = send(
+                target_provider,
+                prompt,
+                "network",
+                has_more_candidates=has_more_candidates,
+            )
+            if response is None or response.status_code != 200:
+                status_code, reason, cooldown_s, abort_group = classify_http_failure(response)
+                if response is not None:
+                    log.warning(
+                        "AI provider %s (%s) returned HTTP %s; trying next candidate",
+                        target_provider.name,
+                        target_provider.model,
+                        response.status_code,
                     )
-                    continue
-            provider_started = self.clock()
-            response = send(p, prompt, "network")
-            if response is None:
-                self.record_health(p, latency_ms=round((self.clock() - provider_started) * 1000), failure="network")
-                self.cooldown(p, 60, reason="network")
-                retry.append(60)
-                continue
-            if response.status_code in (401, 403):
-                log.warning(
-                    "AI provider %s returned HTTP %s; trying next provider",
-                    p.name,
-                    response.status_code,
-                )
-                self.record_health(p, latency_ms=round((self.clock() - provider_started) * 1000), status=response.status_code, failure="authentication")
-                self.cooldown(p, 300, reason="authentication")
-                retry.append(300)
-                continue
-            if response.status_code in (408, 429, 500, 502, 503, 504):
-                seconds = min(60, self.retry_seconds(response))
-                failure = "quota" if response.status_code == 429 else "upstream"
-                log.warning(
-                    "AI provider %s returned HTTP %s; trying next provider",
-                    p.name,
-                    response.status_code,
-                )
-                self.record_health(p, latency_ms=round((self.clock() - provider_started) * 1000), status=response.status_code, failure=failure)
-                self.cooldown(p, seconds, reason=failure)
-                retry.append(seconds)
-                continue
-            if response.status_code != 200:
-                # Never expose provider error bodies (which may echo credentials/prompts).
-                log.warning(
-                    "AI provider %s returned HTTP %s; trying next provider",
-                    p.name,
-                    response.status_code,
-                )
-                self.record_health(p, latency_ms=round((self.clock() - provider_started) * 1000), status=response.status_code, failure="upstream")
-                self.cooldown(p, 300, reason="upstream")
-                retry.append(300)
-                continue
+                return None, (status_code, reason, cooldown_s, abort_group)
+
             repair_category = "parse"
             for repair_attempt in range(2):
                 result, validation_stage, error = parse_and_validate(response)
                 if error is None:
-                    result["_ai"] = {"provider": p.name, "model": p.model}
+                    result["_ai"] = {"provider": target_provider.name, "model": target_provider.model}
                     if repair_attempt:
                         log.info(
-                            "AI retry telemetry provider=%s attempt=2 category=%s self_repair_succeeded=true",
-                            p.name,
+                            "AI retry telemetry provider=%s model=%s attempt=2 category=%s self_repair_succeeded=true",
+                            target_provider.name,
+                            target_provider.model,
                             repair_category,
                         )
-                    log.info("AI provider %s served request with HTTP 200", p.name)
-                    self.record_health(
-                        p,
-                        latency_ms=round((self.clock() - provider_started) * 1000),
-                        status=response.status_code,
+                    log.info(
+                        "AI provider %s (%s) served request with HTTP 200",
+                        target_provider.name,
+                        target_provider.model,
                     )
-                    return result
+                    return result, None
                 invalid_output = True
                 if str(error) == "Empty model response" and repair_attempt == 0 and remaining_seconds() > 1:
                     log.info(
-                        "AI retry telemetry provider=%s attempt=2 category=parse self_repair_succeeded=false empty_response_retry=true",
-                        p.name,
+                        "AI retry telemetry provider=%s model=%s attempt=2 category=parse self_repair_succeeded=false empty_response_retry=true",
+                        target_provider.name,
+                        target_provider.model,
                     )
-                    response = send(p, prompt, "parse")
+                    response = send(
+                        target_provider,
+                        prompt,
+                        "parse",
+                        has_more_candidates=has_more_candidates,
+                    )
                     if response is not None and response.status_code == 200:
                         continue
-                    if response is None:
-                        self.cooldown(p, 60, reason="network")
-                        retry.append(60)
-                        break
-                    if response.status_code in (401, 403):
-                        self.cooldown(p, 300, reason="authentication")
-                        retry.append(300)
-                        break
-                    if response.status_code in (408, 429, 500, 502, 503, 504):
-                        cooldown = min(60, self.retry_seconds(response))
-                        self.cooldown(p, cooldown, reason="quota" if response.status_code == 429 else "upstream")
-                        retry.append(cooldown)
-                        break
+                    return None, classify_http_failure(response)
+
                 reason = (
                     "unsupported_source_reference"
                     if str(error) == "Unsupported source reference"
@@ -1038,7 +1308,7 @@ class Gateway:
                 )
                 log.warning(
                     "AI provider %s rejected structured output (stage=%s reason=%s fields=%s)",
-                    p.name,
+                    target_provider.name,
                     validation_stage,
                     reason,
                     fields,
@@ -1052,35 +1322,120 @@ class Gateway:
                         "Do not add explanation, markdown, or any ID not present in that allowed list."
                     )
                     log.info(
-                        "AI retry telemetry provider=%s attempt=2 category=%s self_repair_succeeded=false pending=true",
-                        p.name,
+                        "AI retry telemetry provider=%s model=%s attempt=2 category=%s self_repair_succeeded=false pending=true",
+                        target_provider.name,
+                        target_provider.model,
                         repair_category,
                     )
-                    response = send(p, repair_prompt, "parse")
+                    response = send(
+                        target_provider,
+                        repair_prompt,
+                        "parse",
+                        has_more_candidates=has_more_candidates,
+                    )
                     if response is not None and response.status_code == 200:
                         continue
-                    if response is None:
-                        self.cooldown(p, 60, reason="network")
-                        retry.append(60)
-                        break
-                    if response.status_code in (401, 403):
-                        self.cooldown(p, 300, reason="authentication")
-                        retry.append(300)
-                        break
-                    if response.status_code in (408, 429, 500, 502, 503, 504):
-                        cooldown = min(60, self.retry_seconds(response))
-                        self.cooldown(p, cooldown, reason="quota" if response.status_code == 429 else "upstream")
-                        retry.append(cooldown)
-                        break
-                self.record_health(p, latency_ms=round((self.clock() - provider_started) * 1000), status=response.status_code, failure="invalid_output")
-                self.cooldown(p, 15, reason="invalid_output")
-                retry.append(15)
+                    return None, classify_http_failure(response)
+
                 log.info(
-                    "AI retry telemetry provider=%s attempt=2 category=%s self_repair_succeeded=false",
-                    p.name,
+                    "AI retry telemetry provider=%s model=%s attempt=2 category=%s self_repair_succeeded=false",
+                    target_provider.name,
+                    target_provider.model,
                     repair_category,
                 )
+                return None, (response.status_code, "invalid_output", 15, False)
+            return None, (None, "invalid_output", 15, False)
+
+        from dataclasses import replace as replace_provider
+
+        for p_index, p in enumerate(providers):
+            if remaining_seconds() <= 0.5:
                 break
+            with self.lock:
+                if not self.reserve(p):
+                    value = self.state(p)
+                    invalid_output |= value.get("failure_reason") == "invalid_output"
+                    retry.append(
+                        max(
+                            60,
+                            value.get("retry_at", self.clock() + 3600) - self.clock(),
+                        )
+                    )
+                    continue
+
+            has_other_providers = p_index < len(providers) - 1
+            provider_started = self.clock()
+            if p.name != "numes":
+                result, failure = run_candidate(p, has_more_candidates=has_other_providers)
+                if result is not None:
+                    self.record_health(
+                        p,
+                        latency_ms=round((self.clock() - provider_started) * 1000),
+                        status=200,
+                    )
+                    return result
+                last_status, last_reason, last_cooldown, _ = failure
+                self.record_health(
+                    p,
+                    latency_ms=round((self.clock() - provider_started) * 1000),
+                    status=last_status,
+                    failure=last_reason,
+                )
+                self.cooldown(p, last_cooldown, reason=last_reason)
+                retry.append(last_cooldown)
+                continue
+
+            static_models = [p.model, *self._configured_numes_fallback_models(p.model)]
+            queue = [m for m in static_models if not self._model_in_cooldown(p, m)] or list(static_models)
+            tried_models = set()
+            catalog_checked = not getattr(self.settings, "numes_discover_free_models", True)
+            last_status, last_reason, last_cooldown = None, "network", 60
+
+            while remaining_seconds() > 0.5:
+                while queue and queue[0] in tried_models:
+                    queue.pop(0)
+                if not queue:
+                    if not catalog_checked and remaining_seconds() > 4.0:
+                        catalog_checked = True
+                        discovered, _ = self._fetch_numes_catalog(
+                            p,
+                            timeout_seconds=min(2.5, remaining_seconds() * 0.25),
+                        )
+                        new_candidates = [
+                            m for m in discovered if m not in tried_models and not self._model_in_cooldown(p, m)
+                        ] or [m for m in discovered if m not in tried_models]
+                        queue.extend(new_candidates)
+                    if not queue:
+                        break
+                candidate_model = queue.pop(0)
+                tried_models.add(candidate_model)
+                target_provider = p if candidate_model == p.model else replace_provider(p, model=candidate_model)
+                has_more_models = bool(queue) or (not catalog_checked and remaining_seconds() > 4.0)
+                has_more_candidates = has_more_models or has_other_providers
+                model_started = self.clock()
+                result, failure = run_candidate(target_provider, has_more_candidates=has_more_candidates)
+                if result is not None:
+                    self._clear_model_cooldown(p, candidate_model)
+                    self.record_health(
+                        p,
+                        latency_ms=round((self.clock() - model_started) * 1000),
+                        status=200,
+                    )
+                    return result
+                last_status, last_reason, last_cooldown, abort_group = failure
+                if abort_group:
+                    break
+                if has_more_candidates and last_reason in {"network", "upstream", "quota", "invalid_output"}:
+                    self._cooldown_model(p, candidate_model, seconds=min(25, last_cooldown), reason=last_reason)
+
+            self.record_health(
+                p,
+                latency_ms=round((self.clock() - provider_started) * 1000),
+                status=last_status,
+                failure=last_reason,
+            )
+            self.cooldown(p, last_cooldown, reason=last_reason)
+            retry.append(last_cooldown)
         if invalid_output:
             raise AIUnavailable(
                 "The AI response did not pass source or format checks. Your request is saved for another attempt.",
