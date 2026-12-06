@@ -3137,4 +3137,29 @@ def create_app(config=None, services=None):
     return app
 
 
-app = create_app()
+def _startup_error_app():
+    fallback = FastAPI(title="CdMento API", version="1.0.0")
+
+    @fallback.middleware("http")
+    async def report_unavailable(request, call_next):
+        return JSONResponse(
+            {
+                "error": "Backend configuration is incomplete. Check Firebase and authentication environment variables."
+            },
+            status_code=503,
+        )
+
+    return fallback
+
+
+def _load_app():
+    try:
+        return create_app()
+    except Exception as error:
+        logging.getLogger("cdmento").error(
+            "FastAPI startup failed (%s)", type(error).__name__
+        )
+        return _startup_error_app()
+
+
+app = _load_app()

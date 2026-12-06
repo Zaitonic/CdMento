@@ -475,6 +475,78 @@ def test_vercel_upload_reports_missing_shared_storage_as_json_and_keeps_session(
     assert services.repo.get("alice", "upload_sessions", session["id"])["parts"] == []
 
 
+def test_vercel_google_firestore_boot_and_auth_routes_are_json(monkeypatch, tmp_path):
+    import firebase_admin
+    from firebase_admin import credentials, firestore
+
+    from backend.main import create_services
+
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setattr(
+        firebase_admin,
+        "get_app",
+        lambda: (_ for _ in ()).throw(ValueError("no initialized test app")),
+    )
+    monkeypatch.setattr(firebase_admin, "initialize_app", lambda **kwargs: object())
+    monkeypatch.setattr(credentials, "Certificate", lambda value: object())
+    monkeypatch.setattr(firestore, "client", lambda: object())
+    monkeypatch.setattr(
+        "backend.main.FirestoreRepository",
+        lambda db, bucket: Repository(tmp_path),
+    )
+    config = Settings(
+        _env_file=None,
+        data_dir=tmp_path,
+        auth_mode="google",
+        data_backend="firestore",
+        firebase_project_id="test-project",
+        firebase_service_account_json="{}",
+        google_client_id="test-client",
+        worker_enabled=False,
+    )
+    services = create_services(config)
+    app = create_app(config=config, services=services)
+
+    with TestClient(app) as client:
+        health = client.get("/api/v1/health")
+        login = client.post(
+            "/api/v1/auth/email/login",
+            json={"email": "missing@example.test", "password": "invalid-test-password", "remember": False},
+        )
+
+    assert health.status_code == 200
+    assert health.headers["content-type"].startswith("application/json")
+    assert health.json()["data_backend"] == "firestore"
+    assert login.status_code == 401
+    assert login.headers["content-type"].startswith("application/json")
+    assert login.json()["error"] == "The email or password is incorrect. Please try again."
+
+
+def test_startup_configuration_failure_returns_json_503(monkeypatch):
+    import backend.main as main
+
+    monkeypatch.setattr(
+        main,
+        "create_app",
+        lambda: (_ for _ in ()).throw(
+            RuntimeError("FIREBASE_SERVICE_ACCOUNT_JSON missing")
+        ),
+    )
+    app = main._load_app()
+
+    with TestClient(app) as client:
+        for response in (
+            client.get("/api/v1/health"),
+            client.post(
+                "/api/v1/auth/email/login",
+                json={"email": "student@example.test", "password": "test", "remember": False},
+            ),
+        ):
+            assert response.status_code == 503
+            assert response.headers["content-type"].startswith("application/json")
+            assert response.json()["error"].startswith("Backend configuration is incomplete.")
+
+
 
 def test_chat_uses_owned_sources_and_persists(env):
     client, services, _ = env
