@@ -1030,3 +1030,124 @@ def test_chat_allows_greeting_and_cdmento_identity_without_weakening_study_groun
 
     with pytest.raises(AIUnavailable):
         ai.answer({}, sources, "Explain variables cleanly", [])
+
+
+def test_numes_skips_stalled_ergo_fallback_in_second_cycle_and_recovers_deepseek(tmp_path, monkeypatch):
+    monkeypatch.setattr("backend.providers.gateway.time.sleep", lambda _: None)
+    now = [1000.0]
+    models_seen = []
+
+    def handler(request):
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": []})
+        payload = json.loads(request.content)
+        models_seen.append(payload["model"])
+        if payload["model"] == "amazon/ergo-1.0:free":
+            now[0] += 5.1
+            raise httpx.ReadTimeout("ergo silent stall", request=request)
+        if models_seen.count("deepseek/deepseek-v4.1-flash:free") < 2:
+            now[0] += 0.2
+            return httpx.Response(
+                429,
+                json={"error": {"code": 429, "message": "busy", "metadata": {"error_type": "provider_overloaded"}}},
+            )
+        return stream_response(json.dumps(valid_answer()))
+
+    gateway = Gateway(
+        settings(
+            tmp_path,
+            cloudflare_api_token="cf-token",
+            cloudflare_account_id="a" * 32,
+            cloudflare_free_tier_confirmed=True,
+        ),
+        Repository(tmp_path),
+        httpx.MockTransport(handler),
+        clock=lambda: now[0],
+    )
+    result = gateway.complete(GroundedAnswer, "Return JSON", "Explain variables.")
+
+    assert result["_ai"] == {"provider": "numes", "model": "deepseek/deepseek-v4.1-flash:free"}
+    assert models_seen == [
+        "deepseek/deepseek-v4.1-flash:free",
+        "amazon/ergo-1.0:free",
+        "deepseek/deepseek-v4.1-flash:free",
+    ]
+
+
+def test_vercel_job_uses_short_lease_and_resets_retries_on_checkpoint(tmp_path, monkeypatch):
+    monkeypatch.setenv("VERCEL", "1")
+    repo = Repository(tmp_path)
+    cfg = settings(tmp_path)
+    ai = AIService(cfg, repo)
+    svc = Services(cfg, repo, object(), ai)
+
+    owner = "u1"
+    repo.put(owner, "notebooks", {"id": "nb1", "title": "Nb"})
+    repo.put(
+        owner,
+        "sources",
+        {
+            "id": "s1",
+            "notebook": "nb1",
+            "name": "Doc.docx",
+            "status": "ready",
+            "text": "Word " * 1600,
+            "checksum": "c1",
+            "chunks": [
+                {"section": 1, "text": "Part one. " + "a" * 6200},
+                {"section": 2, "text": "Part two. " + "b" * 100},
+            ],
+        },
+    )
+    job = svc.enqueue(
+        owner,
+        "generate",
+        notebook="nb1",
+        source_ids=["s1"],
+        request={"kind": "guide", "style": "detailed", "topic": "", "count": 8, "difficulty": "medium", "pages": None, "source_ids": ["s1"]},
+        cache_key="k1",
+        artifact_id="art1",
+        retry_count=4,
+    )
+
+    monkeypatch.setattr(
+        ai.gateway,
+        "complete",
+        lambda *args, **kwargs: {
+            "title": "Guide",
+            "overview": "Overview",
+            "sections": [{"heading": "H1", "content": "C1"}],
+            "practice_questions": [],
+            "warnings": [],
+            "_ai": {"provider": "numes", "model": cfg.numes_model},
+        },
+    )
+    before = __import__("time").time()
+    svc.run_job(owner, job["id"])
+    updated = repo.get(owner, "jobs", job["id"])
+    assert updated["progress"] == 1
+    assert updated["total"] == 2
+    assert updated["retry_count"] == 0
+    assert updated["status"] == "queued"
+
+    # Also verify active lease during processing on Vercel is bounded (~75s), never 600s.
+    monkeypatch.setattr(ai.gateway, "complete", lambda *args, **kwargs: (_ for _ in ()).throw(AIUnavailable(retry_after=3)))
+    svc.run_job(owner, job["id"])
+    waiting = repo.get(owner, "jobs", job["id"])
+    assert waiting["status"] == "waiting"
+    assert waiting["lease_until"] == 0
+    assert waiting["retry_at"] - before < 15
+
+
+def test_reviewer_section_aliases_normalize_cleanly():
+    payload = {
+        "title": "Tech Guide",
+        "summary": "Brief overview of sections.",
+        "topics": [{"title": "Architecture", "text": "Modular design details."}],
+        "questions": [{"question": "Why modular?", "answer": "For maintainability."}],
+    }
+    normalized = normalize_structured_output(ReviewerBatch, payload)
+    validated = ReviewerBatch.model_validate(normalized)
+    assert validated.sections[0].heading == "Architecture"
+    assert validated.sections[0].content == "Modular design details."
+    assert validated.practice_questions[0].question == "Why modular?"

@@ -430,7 +430,8 @@ class AIService:
         is_identity_question = bool(
             re.fullmatch(
                 r"(hi|hello|hey|good (morning|afternoon|evening)|"
-                r"((hi|hello|hey)\s+)?(who|what) (are|is) (you|cdmento)(\s+and\s+what\s+(can|do)\s+you\s+(do|offer))?|"
+                r"((hi|hello|hey)\s+)?(who|what) (are|is) (you|this|cdmento)(\s+and\s+what\s+(can|do)\s+you\s+(do|offer))?|"
+                r"((hi|hello|hey)\s+)?(tell me about (yourself|cdmento)|introduce yourself|who made you|how (do|can) you help( me)?)|"
                 r"((hi|hello|hey)\s+)?what (can|do) (you|cdmento) (do|offer)(\s+for\s+(me|students|us))?)",
                 clean_q,
             )
@@ -528,10 +529,8 @@ class AIService:
         ai = result.pop("_ai", None)
         return {"brief": result, "support": brief_support(result), "_ai": ai}
 
-    def reviewer(
-        self, request, sources, checkpoint=None, save_checkpoint=None, max_batches=None
-    ):
-        pages = request.get("pages")
+    @staticmethod
+    def reviewer_batches(sources, pages=None):
         units = source_units(sources, pages)
         if not units:
             raise ValueError(
@@ -551,6 +550,13 @@ class AIService:
             size += len(unit["text"])
         if current:
             batches.append(current)
+        return batches
+
+    def reviewer(
+        self, request, sources, checkpoint=None, save_checkpoint=None, max_batches=None
+    ):
+        pages = request.get("pages")
+        batches = self.reviewer_batches(sources, pages)
         results = list(checkpoint or [])
         stop_at = len(batches) if max_batches is None else min(len(batches), len(results) + max_batches)
         for index in range(len(results), stop_at):

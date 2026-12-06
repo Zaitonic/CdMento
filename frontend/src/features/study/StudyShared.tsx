@@ -106,6 +106,18 @@ export function isResumableGenerationJob(
   );
 }
 
+function formatJobProgress(job: any) {
+  if (job.status === "waiting") {
+    return `${job.error || "AI temporarily unavailable."} Retrying automatically after ${new Date(job.retry_at * 1000).toLocaleTimeString()}`;
+  }
+  if (job.progress) {
+    return job.total
+      ? `Processed ${job.progress} of ${job.total} document parts…`
+      : `Processed ${job.progress} document parts…`;
+  }
+  return "Creating your study material…";
+}
+
 export function useArtifacts(kind: string, sourceId?: string) {
   const ai = useAI();
   const [topic, setTopic] = useState("");
@@ -204,12 +216,20 @@ export function useArtifacts(kind: string, sourceId?: string) {
         if (job) {
           setBusy(true);
           try {
-            await waitForJob(job.id);
+            await waitForJob(
+              job.id,
+              (progressJob) => {
+                if (mounted.current) setProgress(formatJobProgress(progressJob));
+              },
+            );
             if (mounted.current) await reload();
           } catch (e: any) {
             if (mounted.current) setError(e.message);
           } finally {
-            if (mounted.current) setBusy(false);
+            if (mounted.current) {
+              setProgress("");
+              setBusy(false);
+            }
           }
         }
       })
@@ -258,14 +278,7 @@ export function useArtifacts(kind: string, sourceId?: string) {
         const job = await waitForJob(
           response.job_id,
           (job) => {
-            if (mounted.current)
-              setProgress(
-                job.status === "waiting"
-                  ? `${job.error || "AI temporarily unavailable."} Retrying automatically after ${new Date(job.retry_at * 1000).toLocaleTimeString()}`
-                  : job.progress
-                    ? `Processed ${job.progress} document parts…`
-                    : "Creating your study material…",
-              );
+            if (mounted.current) setProgress(formatJobProgress(job));
           },
           {
             timeoutMs: 6 * 60 * 1000,

@@ -369,7 +369,12 @@ def normalize_structured_output(model, value):
             "ConceptMap": {"nodes": ("concepts",), "edges": ("relationships",)},
             "ReviewerBatch": {
                 "overview": ("summary",),
-                "practice_questions": ("practiceQuestions",),
+                "sections": ("topics", "modules"),
+                "practice_questions": ("practiceQuestions", "questions"),
+            },
+            "ReviewerSection": {
+                "heading": ("title", "name", "section"),
+                "content": ("text", "body", "summary"),
             },
             "SearchBrief": {
                 "title": ("topic", "subject", "heading", "name", "query"),
@@ -399,6 +404,15 @@ def normalize_structured_output(model, value):
             if len(trimmed) > 160:
                 trimmed = trimmed[:157].rstrip() + "..."
             field_value = trimmed
+        elif model.__name__ == "ReviewerBatch" and name == "title" and isinstance(field_value, str):
+            trimmed = " ".join(field_value.split())
+            if len(trimmed) > 200:
+                trimmed = trimmed[:197].rstrip() + "..."
+            field_value = trimmed
+        elif model.__name__ == "ReviewerBatch" and name == "sections" and isinstance(field_value, list):
+            field_value = field_value[:8]
+        elif model.__name__ == "ReviewerBatch" and name == "practice_questions" and isinstance(field_value, list):
+            field_value = field_value[:8]
         if name == "source_ids" and isinstance(field_value, str):
             field_value = [field_value]
         elif model.__name__ == "QuizQuestion" and name == "correct" and isinstance(field_value, str):
@@ -1098,7 +1112,7 @@ class Gateway:
         invalid_output = False
         started = self.clock()
         # Reserve headroom inside Vercel's 60s function limit while letting active streams finish cleanly.
-        deadline = started + min(45, self.settings.ai_request_timeout_seconds)
+        deadline = started + min(46, self.settings.ai_request_timeout_seconds)
         providers = [p for p in self.providers if not check or check(p.name)]
         attempt_cap_setting = float(getattr(self.settings, "ai_attempt_timeout_seconds", 24))
         first_token_cap_setting = float(getattr(self.settings, "ai_first_token_timeout_seconds", 12))
@@ -1160,7 +1174,7 @@ class Gateway:
                     # Streaming callers use first-token timeout for stall protection, so active streams get full remaining budget.
                     per_call_cap = min(float(target_provider.timeout_seconds), remaining)
                     first_token_limit = (
-                        (min(8.0, first_token_cap_setting) if target_provider.name == "numes" and target_provider.model != self.settings.numes_model else first_token_cap_setting)
+                        (min(5.0, first_token_cap_setting) if target_provider.name == "numes" and target_provider.model != self.settings.numes_model else first_token_cap_setting)
                         if has_more_candidates
                         else None
                     )
@@ -1512,13 +1526,14 @@ class Gateway:
             known_models = list(static_models)
             queue = [m for m in static_models if not self._model_in_cooldown(p, m)] or list(static_models)
             tried_round1 = set()
+            stalled_fallbacks = set()
             catalog_checked = not discover_enabled
             last_status, last_reason, last_cooldown = None, "network", 3
             numes_tries = 0
             key_aborted = False
 
             # Cycle 1 walks primary -> fallback :free models -> /models discovery; additional rounds
-            # continuously retry Numes #1 across free models on shared-capacity glitches within budget.
+            # continuously retry Numes #1 across responsive free models within budget.
             while remaining_seconds() > 0.5 and numes_tries < numes_max_cycles:
                 if not queue:
                     if not catalog_checked and remaining_seconds() > 4.0:
@@ -1539,6 +1554,10 @@ class Gateway:
                     if not queue:
                         if single_model_mode or last_reason == "invalid_output":
                             break
+                        # Skip retrying secondary models that stalled silently in cycle 1 so budget goes to primary/backup.
+                        retry_pool = [
+                            m for m in known_models if m == p.model or m not in stalled_fallbacks
+                        ] or list(known_models)
                         # Preserve >=20s headroom for Cloudflare backup if Numes stays throttled after round 1.
                         if has_other_providers and (
                             (self.clock() - provider_started) >= numes_budget
@@ -1549,7 +1568,7 @@ class Gateway:
                         if backoff >= remaining_seconds() - (20.0 if has_other_providers else 1.0):
                             break
                         time.sleep(backoff)
-                        next_model = known_models[numes_tries % len(known_models)]
+                        next_model = retry_pool[numes_tries % len(retry_pool)]
                         queue.append(next_model)
 
                 candidate_model = queue.pop(0)
@@ -1570,11 +1589,12 @@ class Gateway:
                     has_more_candidates=has_more_candidates,
                     max_attempts_override=None if (single_model_mode or is_round1) else 1,
                 )
+                model_elapsed = max(0.0, self.clock() - model_started)
                 if result is not None:
                     self._clear_model_cooldown(p, candidate_model)
                     self.record_health(
                         p,
-                        latency_ms=round((self.clock() - model_started) * 1000),
+                        latency_ms=round(model_elapsed * 1000),
                         status=200,
                     )
                     return result
@@ -1582,6 +1602,8 @@ class Gateway:
                 if abort_group:
                     key_aborted = True
                     break
+                if candidate_model != p.model and (last_status is None or last_status == 504) and model_elapsed >= 4.0:
+                    stalled_fallbacks.add(candidate_model)
                 if has_more_candidates and last_reason in {"network", "upstream", "quota", "invalid_output"}:
                     self._cooldown_model(p, candidate_model, seconds=min(5, last_cooldown), reason=last_reason)
 

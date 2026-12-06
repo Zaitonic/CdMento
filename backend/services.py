@@ -84,11 +84,14 @@ class Services:
             return
         if job["status"] == "processing" and job.get("lease_until", 0) > time.time():
             return
+        vercel_env = os.getenv("VERCEL") == "1" or bool(os.getenv("VERCEL_ENV"))
+        # Vercel functions hard-stop at 60s, so use a short lease instead of locking polls for 10 minutes.
+        lease_seconds = 75 if vercel_env else 600
         try:
             job = self.repo.put(
                 owner,
                 "jobs",
-                {**job, "status": "processing", "lease_until": time.time() + 600},
+                {**job, "status": "processing", "lease_until": time.time() + lease_seconds},
                 expected=job["revision"],
             )
         except Conflict:
@@ -127,6 +130,7 @@ class Services:
                 {
                     **job,
                     "status": "waiting" if attempts <= 5 else "failed",
+                    "lease_until": 0,
                     "retry_count": attempts,
                     "retry_at": time.time() + error.retry_after,
                     "error": str(error),
@@ -250,22 +254,35 @@ class Services:
         job["input_versions"] = versions
         ai = self.ai_for(owner)
 
+        vercel_step = os.getenv("VERCEL") == "1" or bool(os.getenv("VERCEL_ENV"))
+        lease_seconds = 75 if vercel_step else 600
+        if job["request"]["kind"] == "guide" and hasattr(ai, "reviewer_batches"):
+            total_parts = len(ai.reviewer_batches(sources, job["request"].get("pages")))
+        elif job["request"]["kind"] == "guide":
+            total_parts = None
+        else:
+            total_parts = max(1, (int(job["request"].get("count") or 1) + 5) // 6)
+
         def checkpoint(results):
             progress = results.get("_batch_count", 0) if isinstance(results, dict) else len(results)
+            payload = {
+                **job,
+                "checkpoint": results,
+                "progress": progress,
+                "retry_count": 0,
+                "error": None,
+                "error_kind": None,
+                "lease_until": time.time() + lease_seconds,
+            }
+            if total_parts is not None:
+                payload["total"] = total_parts
             updated = self.repo.put(
                 owner,
                 "jobs",
-                {
-                    **job,
-                    "checkpoint": results,
-                    "progress": progress,
-                    "lease_until": time.time() + 600,
-                },
+                payload,
                 expected=job["revision"],
             )
             job.update(updated)
-
-        vercel_step = os.getenv("VERCEL") == "1" or bool(os.getenv("VERCEL_ENV"))
         if job["request"]["kind"] == "guide" and hasattr(ai, "reviewer"):
             if vercel_step:
                 result = ai.reviewer(
