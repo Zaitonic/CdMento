@@ -18,6 +18,7 @@ import { toast } from "sonner";
 import { useStore } from "../../lib/store";
 import { api, json, waitForJob } from "../../lib/api";
 import { useAI, AIAccess } from "../ai/AIAccess";
+import { Markdown, escapeHtml, markdownToHtml } from "../../ui/Markdown";
 type Citation = {
   source_id: string;
   name: string;
@@ -316,6 +317,12 @@ export default function AssistantPage() {
   }
   async function saveNote(message: Message) {
     const noteId = crypto.randomUUID();
+    const answerHtml = markdownToHtml(message.text);
+    const citationHtml = (message.citations || [])
+      .map((c) =>
+        `<p>${escapeHtml(`${c.name}${c.page ? ` · page ${c.page}` : ""}${c.quote ? `: ${c.quote}` : ""}`)}</p>`,
+      )
+      .join("");
     s.set({
       notes: [
         ...s.notes,
@@ -323,25 +330,8 @@ export default function AssistantPage() {
           id: noteId,
           notebook: s.active,
           title: "Study explanation",
-          content: "",
-          document: {
-            type: "doc",
-            content: [
-              {
-                type: "paragraph",
-                content: [{ type: "text", text: message.text }],
-              },
-              ...(message.citations?.map((c) => ({
-                type: "paragraph",
-                content: [
-                  {
-                    type: "text",
-                    text: `${c.name}${c.page ? ` · page ${c.page}` : ""}${c.quote ? `: ${c.quote}` : ""}`,
-                  },
-                ],
-              })) || []),
-            ],
-          },
+          content: `${answerHtml}${citationHtml}`,
+          document: null,
         },
       ],
     });
@@ -468,7 +458,7 @@ export default function AssistantPage() {
                   <small title={m.ai ? `${m.ai.provider} · ${m.ai.model}` : undefined}>
                     {m.role === "user" ? "YOU" : "CDMENTO"}
                   </small>
-                  <p>{m.text}</p>
+                  <Markdown className="message-markdown" text={m.text} />
                   {m.citations?.length ? (
                     <>
                       <div className="citation-list">
@@ -496,7 +486,7 @@ export default function AssistantPage() {
               <>
                 <article className="message user">
                   <small>YOU</small>
-                  <p>{pending}</p>
+                  <Markdown className="message-markdown" text={pending} />
                 </article>
                 <p className="thinking">
                   <Loader2 size={15} className="spin" />
