@@ -236,10 +236,12 @@ def test_all_exhausted_providers_return_retry_without_secrets(tmp_path):
 def test_reviewer_processes_last_section_without_citation_output(tmp_path):
     seen = []
     max_tokens = []
+    temperatures = []
 
     def handler(request):
         payload = json.loads(request.content)
         max_tokens.append(payload["max_tokens"])
+        temperatures.append(payload["temperature"])
         prompt = (
             payload["contents"][0]["parts"][0]["text"]
             if "contents" in payload
@@ -290,6 +292,7 @@ def test_reviewer_processes_last_section_without_citation_output(tmp_path):
     )
     assert any("End of the chapter." in p for p in seen)
     assert max_tokens == [1200, 1200]
+    assert temperatures == [0.2, 0.2]
     assert review["coverage"]["parts"] == 2
     assert any("pages 3" in w for w in review["warnings"])
     assert len(review["sections"]) == 2
