@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.config import Settings
-from backend.ai import AIService, PROMPT_REVISION, SYSTEM
+from backend.ai import AIService, PROMPT_REVISION, SYSTEM, select_chat_units, source_units
 from backend.main import create_app
 from backend.providers.gateway import (
     AIUnavailable,
@@ -1151,3 +1151,23 @@ def test_reviewer_section_aliases_normalize_cleanly():
     assert validated.sections[0].heading == "Architecture"
     assert validated.sections[0].content == "Modular design details."
     assert validated.practice_questions[0].question == "Why modular?"
+
+
+def test_broad_topic_chat_query_spreads_selection_across_single_document():
+    sources = [
+        {
+            "id": "doc-1",
+            "name": "Chapter_1-to-3.docx",
+            "chunks": [
+                {"section": i, "text": f"Chapter section {i} discusses module {i}. " + ("detail " * 80)}
+                for i in range(1, 21)
+            ],
+        }
+    ]
+    units = source_units(sources)
+    selected = select_chat_units(units, "what are the topics", sources_count=1)
+    selected_sections = [u["section"] for u in selected]
+
+    assert len(selected) == 12
+    assert selected_sections[0] == 1
+    assert selected_sections[-1] == 20

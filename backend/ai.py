@@ -19,7 +19,7 @@ from .schemas import (
 from .documents import reading_sections
 from .providers.gateway import Gateway
 
-PROMPT_REVISION = 6
+PROMPT_REVISION = 7
 MAX_BRIEF_POINTS = 6
 INSUFFICIENT_EVIDENCE_ANSWER = (
     "I couldn't find that information in the selected sources."
@@ -65,6 +65,10 @@ CHAT_INSTRUCTION = (
     "Keep raw source IDs and evidence dumps out of the answer field; the app displays "
     "the separate citations as clickable references. "
     "Every citation needs a short verbatim quote from the evidence and a page or section. "
+    "If the student simply asks what the topics, chapters, sections, main ideas, "
+    "overview, or summary of the sources are, synthesize the answer directly from "
+    "the supplied headings and passages with short verbatim quotes—never claim "
+    "the answer is missing just because words like 'topics' or 'summary' do not appear verbatim. "
     "If the answer is absent from the selected sources, set answer to exactly "
     f'"{INSUFFICIENT_EVIDENCE_ANSWER}" and return empty citations and source_ids. '
     "Otherwise, even a one-sentence follow-up needs at least one source citation. "
@@ -208,6 +212,32 @@ def rank_source_units(units, query="", max_per_source=3, max_total=12):
     return select_diverse_units(
         sorted(units, key=score, reverse=True), max_per_source, max_total
     )
+
+
+_BROAD_TOPIC_QUERY = re.compile(
+    r"\b(?:topics?|chapters?|sections?|outline|overview|summary|summarize|summarise|"
+    r"main ideas?|key points?|contents?|covered?|about this|about the)\b",
+    re.IGNORECASE,
+)
+
+
+def select_chat_units(units, question, sources_count=1):
+    """Select broad evenly-spaced passages for overview questions, or top keyword matches."""
+    max_per_source = max(3, 12 // max(1, sources_count))
+    if not units or not _BROAD_TOPIC_QUERY.search(question):
+        return rank_source_units(units, question, max_per_source=max_per_source, max_total=12)
+    by_source = {}
+    for u in units:
+        by_source.setdefault(u["source_id"], []).append(u)
+    picked = []
+    for src_units in by_source.values():
+        if len(src_units) <= max_per_source:
+            picked.extend(src_units)
+        else:
+            step = (len(src_units) - 1) / max(1, max_per_source - 1)
+            indices = sorted({round(i * step) for i in range(max_per_source)})
+            picked.extend(src_units[i] for i in indices)
+    return picked[:12]
 
 
 def evidence_text(units):
@@ -420,7 +450,7 @@ class AIService:
         return result
 
     def answer(self, notebook, sources, question, history):
-        units = rank_source_units(source_units(sources), question)
+        units = select_chat_units(source_units(sources), question, len(sources))
         history_text = "\n".join(
             f"{m['role']}: {m['text'][:700]}" for m in history[-6:]
         )
