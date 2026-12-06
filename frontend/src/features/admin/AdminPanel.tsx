@@ -242,7 +242,27 @@ export default function AdminPanel() {
     }
   };
 
-  // Refresh all data
+  const refreshActiveTab = async (tab: TabKind = activeTab) => {
+    setLoading(true);
+    const loaders: Promise<void>[] = [loadKpis()];
+    if (tab === "dashboard") {
+      loaders.push(loadAccessLogs(), loadActivityLogs(), loadFeedback(), loadErrorLogs());
+    } else if (tab === "access") {
+      loaders.push(loadAccessLogs());
+    } else if (tab === "activity") {
+      loaders.push(loadActivityLogs());
+    } else if (tab === "feedback") {
+      loaders.push(loadFeedback());
+    } else if (tab === "errors") {
+      loaders.push(loadErrorLogs());
+    } else if (tab === "system") {
+      loaders.push(loadSystemStats());
+    }
+    await Promise.all(loaders);
+    setLoading(false);
+  };
+
+  // Manual full refresh triggered by the user
   const refreshAll = async () => {
     setLoading(true);
     await Promise.all([
@@ -257,27 +277,28 @@ export default function AdminPanel() {
   };
 
   useEffect(() => {
-    refreshAll();
+    if (location.pathname === "/admin/users") return;
+    refreshActiveTab(activeTab);
     const refreshTimer = window.setInterval(() => {
-      if (!document.hidden) refreshAll();
-    }, 10000);
-    const handleFocus = () => refreshAll();
-    window.addEventListener("focus", handleFocus);
+      if (!document.hidden) refreshActiveTab(activeTab);
+    }, 60000);
     return () => {
       window.clearInterval(refreshTimer);
-      window.removeEventListener("focus", handleFocus);
     };
-  }, []);
+  }, [activeTab, location.pathname]);
 
   useEffect(() => {
+    if (location.pathname === "/admin/users" || activeTab !== "access") return;
     loadAccessLogs();
   }, [accessPage, accessStatus, accessSearch]);
 
   useEffect(() => {
+    if (location.pathname === "/admin/users" || activeTab !== "activity") return;
     loadActivityLogs();
   }, [activityPage, activitySearch]);
 
   useEffect(() => {
+    if (location.pathname === "/admin/users" || activeTab !== "feedback") return;
     loadFeedback();
   }, [feedbackStatus]);
 

@@ -69,6 +69,7 @@ describe("non-JSON API failures", () => {
   it.each([
     { status: 413, message: "The upload request is too large for the server." },
     { status: 500, message: "Upload service error." },
+    { status: 502, message: "Upload failed due to a temporary server error." },
     { status: 504, message: "Upload timed out." },
   ])("shows a clear upload message for an HTML $status response", async ({ status, message }) => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("Gateway error", { status })));

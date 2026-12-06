@@ -177,6 +177,24 @@ def _is_vercel_env():
     return os.getenv("VERCEL") == "1" or bool(os.getenv("VERCEL_ENV"))
 
 
+def _is_quota_error(error):
+    seen = set()
+    current = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if type(current).__name__ == "ResourceExhausted":
+            return True
+        try:
+            from google.api_core.exceptions import ResourceExhausted
+
+            if isinstance(current, ResourceExhausted):
+                return True
+        except ImportError:
+            pass
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def client_ip(request: Request):
     forwarded = request.headers.get("x-forwarded-for", "")
     if _is_vercel_env() and forwarded:
@@ -277,6 +295,24 @@ def create_app(config=None, services=None):
         max_age=3600,
     )
 
+    def _unexpected_json_response(request, error):
+        if _is_quota_error(error):
+            return JSONResponse(
+                {
+                    "error": "Database daily quota reached. Please try again after the daily reset."
+                },
+                status_code=503,
+            )
+        logging.getLogger("cdmento").exception(
+            "Unhandled error for %s %s", request.method, request.url.path
+        )
+        return JSONResponse(
+            {
+                "error": "The server could not complete this request. Your saved data has not been reset."
+            },
+            status_code=500,
+        )
+
     @app.middleware("http")
     async def request_guard(request, call_next):
         origin = request.headers.get("origin")
@@ -301,7 +337,10 @@ def create_app(config=None, services=None):
             return JSONResponse(
                 {"error": "The upload exceeds the 10 MB limit."}, status_code=413
             )
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        except Exception as error:
+            response = _unexpected_json_response(request, error)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Cache-Control"] = "no-store"
         return response
@@ -335,15 +374,7 @@ def create_app(config=None, services=None):
 
     @app.exception_handler(Exception)
     async def unexpected_error(request, error):
-        logging.getLogger("cdmento").exception(
-            "Unhandled error for %s %s", request.method, request.url.path
-        )
-        return JSONResponse(
-            {
-                "error": "The server could not complete this request. Your saved data has not been reset."
-            },
-            status_code=500,
-        )
+        return _unexpected_json_response(request, error)
 
     def owned(owner, kind, record_id):
         value = repo.get(owner, kind, record_id)
@@ -874,7 +905,7 @@ def create_app(config=None, services=None):
                     {**account, "disabled": bool(disabled), "updated_at": now()},
                 )
 
-    def merged_admin_users(warnings=None):
+    def merged_admin_users(warnings=None, include_activity_counts=True):
         """Firebase Auth + custom Google/email accounts + Firestore profiles.
 
         Every source is merged, and a user with no profile document is still
@@ -971,26 +1002,31 @@ def create_app(config=None, services=None):
                 "sources": sources,
             }
 
-        logs = repo.list("__system_admin__", "access_logs") or []
-        activities = repo.list("__system_admin__", "activity_logs") or []
+        if include_activity_counts:
+            logs = repo.list("__system_admin__", "access_logs", limit=500, order_by="timestamp") or []
+            activities = repo.list("__system_admin__", "activity_logs", limit=500, order_by="timestamp") or []
+        else:
+            logs = []
+            activities = []
         for item in merged.values():
             email = (item.get("email") or "").strip().casefold()
-            successes = [
-                log
-                for log in logs
-                if (log.get("email") or "").strip().casefold() == email
-                and log.get("status") == "success"
-            ]
-            item["login_count"] = len(successes)
-            item["activity_count"] = sum(
-                1
-                for log in activities
-                if (log.get("user") or "").strip().casefold() == email
-            )
-            if not item.get("last_sign_in_at") and successes:
-                item["last_sign_in_at"] = max(
-                    (log.get("timestamp") or "" for log in successes), default=None
+            if include_activity_counts:
+                successes = [
+                    log
+                    for log in logs
+                    if (log.get("email") or "").strip().casefold() == email
+                    and log.get("status") == "success"
+                ]
+                item["login_count"] = len(successes)
+                item["activity_count"] = sum(
+                    1
+                    for log in activities
+                    if (log.get("user") or "").strip().casefold() == email
                 )
+                if not item.get("last_sign_in_at") and successes:
+                    item["last_sign_in_at"] = max(
+                        (log.get("timestamp") or "" for log in successes), default=None
+                    )
             item.setdefault("sources", [])
             item.setdefault("email_verified", False)
         return sorted(
@@ -1043,7 +1079,10 @@ def create_app(config=None, services=None):
         }
 
     def _admin_user_record(uid):
-        return next((item for item in merged_admin_users() if item["uid"] == uid), None)
+        return next(
+            (item for item in merged_admin_users(include_activity_counts=False) if item["uid"] == uid),
+            None,
+        )
 
     def _ensure_user_profile(uid, **fields):
         """Create a profile even for accounts that never had one written."""
@@ -1119,9 +1158,21 @@ def create_app(config=None, services=None):
         if not user:
             raise HTTPException(404, "User not found.")
         email = (user.get("email") or "").casefold()
-        logins = [item for item in repo.list("__system_admin__", "access_logs") if item.get("email", "").casefold() == email]
-        activity = [item for item in repo.list("__system_admin__", "activity_logs") if item.get("user", "").casefold() == email]
-        tickets = [item for item in repo.list("__system_admin__", "feedback") if item.get("user", "").casefold() == email]
+        logins = [
+            item
+            for item in repo.list("__system_admin__", "access_logs", limit=200, order_by="timestamp")
+            if item.get("email", "").casefold() == email
+        ]
+        activity = [
+            item
+            for item in repo.list("__system_admin__", "activity_logs", limit=200, order_by="timestamp")
+            if item.get("user", "").casefold() == email
+        ]
+        tickets = [
+            item
+            for item in repo.list("__system_admin__", "feedback", limit=200, order_by="created_at")
+            if item.get("user", "").casefold() == email
+        ]
         return {**user, "logins": logins, "activity": activity, "tickets": tickets}
 
     @app.post("/api/v1/auth/demo/login")
@@ -2807,132 +2858,22 @@ def create_app(config=None, services=None):
     # Admin API & Monitoring Endpoints (Protected by AdminOwner)
     # --------------------------------------------------------------------------
 
-    def seed_admin_data_if_empty():
-        try:
-            existing = repo.list("__system_admin__", "access_logs")
-            if not existing:
-                now_str = datetime.now(timezone.utc).isoformat()
-                now_t = time.time()
-                sample_access = [
-                    {
-                        "id": identifier(),
-                        "email": "lozadamarklaurence226@gmail.com",
-                        "role": "admin",
-                        "auth_method": "google",
-                        "status": "success",
-                        "ip": "127.0.0.1",
-                        "timestamp": now_str,
-                    },
-                    {
-                        "id": identifier(),
-                        "email": "student1@cdm.edu.ph",
-                        "role": "student",
-                        "auth_method": "google",
-                        "status": "success",
-                        "ip": "112.198.71.4",
-                        "timestamp": datetime.fromtimestamp(now_t - 7200, tz=timezone.utc).isoformat(),
-                    },
-                    {
-                        "id": identifier(),
-                        "email": "unknown@malicious.com",
-                        "role": "student",
-                        "auth_method": "email",
-                        "status": "failed",
-                        "ip": "185.220.101.5",
-                        "timestamp": datetime.fromtimestamp(now_t - 14400, tz=timezone.utc).isoformat(),
-                    },
-                ]
-                for item in sample_access:
-                    repo.put("__system_admin__", "access_logs", item)
-
-                sample_feedback = [
-                    {
-                        "id": identifier(),
-                        "user": "student1@cdm.edu.ph",
-                        "category": "suggestion",
-                        "subject": "Add dark mode toggle to flashcard viewer",
-                        "message": "When studying late at night, the flashcards are bright white. Would love a night mode!",
-                        "status": "open",
-                        "admin_notes": "Added to backlog for next sprint.",
-                        "created_at": datetime.fromtimestamp(now_t - 18000, tz=timezone.utc).isoformat(),
-                    },
-                    {
-                        "id": identifier(),
-                        "user": "student2@cdm.edu.ph",
-                        "category": "bug",
-                        "subject": "PDF file upload on slow mobile connection",
-                        "message": "The progress bar paused on 90% before finishing.",
-                        "status": "resolved",
-                        "admin_notes": "Chunked upload resilience verified.",
-                        "created_at": datetime.fromtimestamp(now_t - 86400, tz=timezone.utc).isoformat(),
-                    },
-                ]
-                for item in sample_feedback:
-                    repo.put("__system_admin__", "feedback", item)
-
-                sample_activity = [
-                    {
-                        "id": identifier(),
-                        "user": "lozadamarklaurence226@gmail.com",
-                        "action": "login",
-                        "target": "Admin Console",
-                        "metadata": "IP: 127.0.0.1",
-                        "timestamp": now_str,
-                    },
-                    {
-                        "id": identifier(),
-                        "user": "student1@cdm.edu.ph",
-                        "action": "generated_quiz",
-                        "target": "Database Normalization Quiz",
-                        "metadata": "10 questions generated via AI",
-                        "timestamp": datetime.fromtimestamp(now_t - 7000, tz=timezone.utc).isoformat(),
-                    },
-                    {
-                        "id": identifier(),
-                        "user": "student1@cdm.edu.ph",
-                        "action": "uploaded_source",
-                        "target": "IT204_Lecture_Notes.pdf",
-                        "metadata": "1.4 MB, 18 pages indexed",
-                        "timestamp": datetime.fromtimestamp(now_t - 7100, tz=timezone.utc).isoformat(),
-                    },
-                ]
-                for item in sample_activity:
-                    repo.put("__system_admin__", "activity_logs", item)
-        except Exception:
-            pass
-
-    def remove_legacy_seed_activity():
-        """Remove rows from the old demo-only admin feed without touching real events."""
-        seeded = {
-            ("lozadamarklaurence226@gmail.com", "login", "Admin Console"),
-            ("student1@cdm.edu.ph", "generated_quiz", "Database Normalization Quiz"),
-            ("student1@cdm.edu.ph", "uploaded_source", "IT204_Lecture_Notes.pdf"),
-        }
-        for item in repo.list("__system_admin__", "activity_logs"):
-            if (item.get("user"), item.get("action"), item.get("target")) in seeded:
-                repo.delete("__system_admin__", "activity_logs", item["id"])
-
-        seeded_access = {
-            ("lozadamarklaurence226@gmail.com", "127.0.0.1"),
-            ("student1@cdm.edu.ph", "112.198.71.4"),
-            ("unknown@malicious.com", "185.220.101.5"),
-        }
-        for item in repo.list("__system_admin__", "access_logs"):
-            if (item.get("email"), item.get("ip")) in seeded_access:
-                repo.delete("__system_admin__", "access_logs", item["id"])
-
-    remove_legacy_seed_activity()
-
-    # Activity and access feeds must contain real events only. Do not seed demo rows.
+    # Activity and access feeds must contain real events only. Do not seed demo rows
+    # or scan admin logs during app startup.
 
     @app.get("/api/v1/admin/dashboard/kpis")
     def admin_dashboard_kpis(admin: AdminOwner):
         try:
-            total_users = len(merged_admin_users())
+            total_users = len(merged_admin_users(include_activity_counts=False))
         except HTTPException:
             raise
 
-        access_logs = repo.list("__system_admin__", "access_logs") or []
+        access_logs = (
+            repo.list(
+                "__system_admin__", "access_logs", limit=500, order_by="timestamp"
+            )
+            or []
+        )
         now_ts = time.time()
         day_ago = now_ts - 86400
 
@@ -2948,10 +2889,20 @@ def create_app(config=None, services=None):
         }
         active_users_today = len(active_today_set) if active_today_set else 1
 
-        feedback_tickets = repo.list("__system_admin__", "feedback") or []
+        feedback_tickets = (
+            repo.list(
+                "__system_admin__", "feedback", limit=200, order_by="created_at"
+            )
+            or []
+        )
         open_tickets = sum(1 for t in feedback_tickets if t.get("status") == "open")
 
-        error_logs = repo.list("__system_admin__", "error_logs") or []
+        error_logs = (
+            repo.list(
+                "__system_admin__", "error_logs", limit=200, order_by="timestamp"
+            )
+            or []
+        )
         unresolved_errors = sum(1 for e in error_logs if e.get("status", "open") == "open")
 
         return {
@@ -2970,7 +2921,12 @@ def create_app(config=None, services=None):
         skip: int = 0,
         limit: int = 50,
     ):
-        items = repo.list("__system_admin__", "access_logs") or []
+        items = (
+            repo.list(
+                "__system_admin__", "access_logs", limit=200, order_by="timestamp"
+            )
+            or []
+        )
         items.sort(key=lambda x: x.get("timestamp", ""), reverse=True)
         if status and status != "all":
             items = [x for x in items if x.get("status") == status]
@@ -2994,7 +2950,12 @@ def create_app(config=None, services=None):
         skip: int = 0,
         limit: int = 50,
     ):
-        items = repo.list("__system_admin__", "activity_logs") or []
+        items = (
+            repo.list(
+                "__system_admin__", "activity_logs", limit=200, order_by="timestamp"
+            )
+            or []
+        )
         items.sort(key=lambda x: x.get("timestamp", ""), reverse=True)
         if search:
             s_lower = search.lower()
@@ -3015,7 +2976,12 @@ def create_app(config=None, services=None):
         skip: int = 0,
         limit: int = 50,
     ):
-        items = repo.list("__system_admin__", "feedback") or []
+        items = (
+            repo.list(
+                "__system_admin__", "feedback", limit=200, order_by="created_at"
+            )
+            or []
+        )
         items.sort(key=lambda x: x.get("created_at", ""), reverse=True)
         if status and status != "all":
             items = [x for x in items if x.get("status") == status]
@@ -3066,7 +3032,12 @@ def create_app(config=None, services=None):
         skip: int = 0,
         limit: int = 50,
     ):
-        items = repo.list("__system_admin__", "error_logs") or []
+        items = (
+            repo.list(
+                "__system_admin__", "error_logs", limit=200, order_by="timestamp"
+            )
+            or []
+        )
         items.sort(key=lambda x: x.get("timestamp", ""), reverse=True)
         if severity and severity != "all":
             items = [x for x in items if x.get("severity") == severity]
@@ -3147,4 +3118,30 @@ def create_app(config=None, services=None):
     return app
 
 
-app = create_app()
+def _startup_error_app(message: str):
+    fallback = FastAPI(title="CdMento API", version="1.0.0")
+
+    @fallback.middleware("http")
+    async def report_unavailable(request, call_next):
+        return JSONResponse({"error": message}, status_code=503)
+
+    return fallback
+
+
+def _load_app():
+    try:
+        return create_app()
+    except Exception as error:
+        logging.getLogger("cdmento").error(
+            "FastAPI startup failed (%s)", type(error).__name__
+        )
+        if _is_quota_error(error):
+            return _startup_error_app(
+                "Database daily quota reached. Please try again after the daily reset."
+            )
+        return _startup_error_app(
+            "Backend configuration is incomplete. Check Firebase and authentication environment variables."
+        )
+
+
+app = _load_app()

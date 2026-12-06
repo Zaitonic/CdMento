@@ -72,6 +72,8 @@ export async function api<T = any>(
       message = isUpload
         ? "Upload service error. Please retry."
         : "The service encountered an error. Please retry.";
+    } else if (isUpload && response.status === 502) {
+      message = "Upload failed due to a temporary server error. Please retry.";
     } else if (isUpload && response.status === 504) {
       message = "Upload timed out. Check your connection and retry.";
     } else if ([502, 503, 504].includes(response.status)) {

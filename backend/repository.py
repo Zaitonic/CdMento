@@ -49,13 +49,18 @@ class Repository:
             ).fetchone()
         return json.loads(row[0]) if row else None
 
-    def list(self, owner, kind):
+    def list(self, owner, kind, limit=None, order_by=None, descending=True):
         with self.connection() as db:
             rows = db.execute(
                 "SELECT body FROM records WHERE owner=? AND kind=? ORDER BY rowid",
                 (owner, kind),
             ).fetchall()
-        return [json.loads(row[0]) for row in rows]
+        items = [json.loads(row[0]) for row in rows]
+        if order_by:
+            items.sort(key=lambda item: str(item.get(order_by) or ""), reverse=descending)
+        if limit is not None:
+            items = items[: max(0, int(limit))]
+        return items
 
     def all_jobs(self):
         with self.connection() as db:
@@ -124,11 +129,18 @@ class FirestoreRepository:
         )
         return self.decode(snapshot.to_dict()) if snapshot.exists else None
 
-    def list(self, owner, kind):
-        return [
-            self.decode(item.to_dict())
-            for item in self.collection(owner, kind).stream()
-        ]
+    def list(self, owner, kind, limit=None, order_by=None, descending=True):
+        query = self.collection(owner, kind)
+        if order_by:
+            from google.cloud import firestore
+
+            direction = (
+                firestore.Query.DESCENDING if descending else firestore.Query.ASCENDING
+            )
+            query = query.order_by(order_by, direction=direction)
+        if limit is not None:
+            query = query.limit(max(1, int(limit)))
+        return [self.decode(item.to_dict()) for item in query.stream()]
 
     def all_jobs(self):
         return [

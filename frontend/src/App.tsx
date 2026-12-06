@@ -150,14 +150,14 @@ export default function App() {
       )
     )
       return;
-    const id = window.setInterval(
-      () =>
-        useStore
-          .getState()
-          .refresh()
-          .catch(() => {}),
-      2000,
-    );
+    const poll = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      useStore
+        .getState()
+        .refresh()
+        .catch(() => {});
+    };
+    const id = window.setInterval(poll, 6000);
     return () => clearInterval(id);
   }, [s.ready, s.sources]);
   const input = useRef<HTMLInputElement>(null);

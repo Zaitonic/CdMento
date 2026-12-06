@@ -133,3 +133,32 @@ def test_vercel_blob_errors_are_reported_without_upstream_details(
         storage.put("tmp/a/0", b"part")
 
     assert "upstream detail" not in str(error.value)
+
+
+def test_vercel_blob_failure_falls_back_to_repository_when_configured(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setattr(
+        "backend.storage._blob_api",
+        lambda: types.SimpleNamespace(
+            put_blob=lambda *args, **kwargs: (_ for _ in ()).throw(
+                RuntimeError("blob store mismatch")
+            ),
+            get_blob=lambda *args, **kwargs: (_ for _ in ()).throw(
+                RuntimeError("blob store mismatch")
+            ),
+            delete_blob=lambda *args, **kwargs: (_ for _ in ()).throw(
+                RuntimeError("blob store mismatch")
+            ),
+        ),
+    )
+    repo = Repository(tmp_path)
+    storage = FileStorage(tmp_path, use_vercel_blob=True, repository=repo)
+    key = "users/alice/sources/source-1/original.txt"
+
+    storage.put(key, b"fallback payload", "text/plain")
+    assert storage.get(key) == b"fallback payload"
+    storage.delete(key)
+    with pytest.raises(FileNotFoundError):
+        storage.get(key)

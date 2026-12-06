@@ -1319,3 +1319,157 @@ def test_custom_profile_is_owned_validated_and_persistent(env):
             == 422
         )
     assert client.get("/api/v1/me/profile").json()["display_name"] == "Curious Student"
+
+
+def test_create_app_performs_zero_repository_calls_on_cold_start(monkeypatch, tmp_path):
+    monkeypatch.setenv("VERCEL", "1")
+    config = Settings(
+        _env_file=None,
+        data_dir=tmp_path,
+        auth_mode="local",
+        data_backend="sqlite",
+        worker_enabled=False,
+    )
+    repo = Repository(tmp_path)
+    calls = []
+    for method in ("get", "list", "put", "delete", "all_jobs"):
+        monkeypatch.setattr(
+            repo,
+            method,
+            lambda *args, _m=method, **kwargs: calls.append((_m, args, kwargs)),
+        )
+    services = Services(config, repo, FileStorage(tmp_path, repository=repo), FakeAI())
+
+    app = create_app(config=config, services=services)
+
+    assert app is not None
+    assert calls == []
+
+
+def test_load_app_reports_quota_and_config_failures_as_json_503(monkeypatch):
+    import backend.main as main
+
+    class ResourceExhausted(Exception):
+        pass
+
+    monkeypatch.setattr(
+        main,
+        "create_app",
+        lambda: (_ for _ in ()).throw(ResourceExhausted("429 Quota exceeded")),
+    )
+    quota_app = main._load_app()
+    with TestClient(quota_app) as client:
+        res = client.post(
+            "/api/v1/auth/email/login",
+            json={"email": "student@example.test", "password": "test", "remember": False},
+        )
+    assert res.status_code == 503
+    assert res.headers["content-type"].startswith("application/json")
+    assert res.json()["error"] == "Database daily quota reached. Please try again after the daily reset."
+
+    monkeypatch.setattr(
+        main,
+        "create_app",
+        lambda: (_ for _ in ()).throw(RuntimeError("FIREBASE_SERVICE_ACCOUNT_JSON missing")),
+    )
+    config_app = main._load_app()
+    with TestClient(config_app) as client:
+        res = client.get("/api/v1/health")
+    assert res.status_code == 503
+    assert res.headers["content-type"].startswith("application/json")
+    assert res.json()["error"].startswith("Backend configuration is incomplete.")
+
+
+def test_runtime_resource_exhausted_returns_json_503(env, monkeypatch):
+    client, services, _ = env
+
+    class ResourceExhausted(Exception):
+        pass
+
+    monkeypatch.setattr(
+        services.repo,
+        "list",
+        lambda *args, **kwargs: (_ for _ in ()).throw(ResourceExhausted("Quota exceeded")),
+    )
+
+    res = client.get("/api/v1/workspace")
+    assert res.status_code == 503
+    assert res.headers["content-type"].startswith("application/json")
+    assert res.json()["error"] == "Database daily quota reached. Please try again after the daily reset."
+
+    monkeypatch.setattr(
+        services.repo,
+        "list",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("unexpected failure")),
+    )
+    err = client.get("/api/v1/workspace")
+    assert err.status_code == 500
+    assert err.headers["content-type"].startswith("application/json")
+    assert "error" in err.json()
+
+
+def test_admin_logs_and_kpis_use_bounded_repository_queries(env, monkeypatch):
+    client, services, app = env
+    app.dependency_overrides[check_admin] = lambda: "admin"
+    calls = []
+    original_list = services.repo.list
+
+    def tracked_list(owner, kind, limit=None, order_by=None, descending=True):
+        calls.append((owner, kind, limit, order_by))
+        return original_list(owner, kind, limit=limit, order_by=order_by, descending=descending)
+
+    monkeypatch.setattr(services.repo, "list", tracked_list)
+
+    assert client.get("/api/v1/admin/access_logs").status_code == 200
+    assert client.get("/api/v1/admin/activity_logs").status_code == 200
+    assert client.get("/api/v1/admin/error_logs").status_code == 200
+    assert client.get("/api/v1/admin/dashboard/kpis").status_code == 200
+
+    system_calls = [c for c in calls if c[0] == "__system_admin__"]
+    assert system_calls
+    assert all(limit is not None for _, _, limit, _ in system_calls)
+
+
+def test_vercel_chunked_upload_succeeds_across_invocations_with_repository_storage(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.delenv("BLOB_READ_WRITE_TOKEN", raising=False)
+    config = Settings(
+        _env_file=None,
+        data_dir=tmp_path,
+        worker_enabled=False,
+        auth_mode="local",
+        data_backend="sqlite",
+    )
+    repo_one = Repository(tmp_path)
+    repo_two = Repository(tmp_path)
+    app_one = create_app(
+        config=config,
+        services=Services(config, repo_one, FileStorage(tmp_path, repository=repo_one), FakeAI()),
+    )
+    app_two = create_app(
+        config=config,
+        services=Services(config, repo_two, FileStorage(tmp_path, repository=repo_two), FakeAI()),
+    )
+    for instance in (app_one, app_two):
+        instance.dependency_overrides[user] = lambda: "alice"
+
+    content = b"Chunked study notes. " + b"x" * 3_500_000
+    part_size = 3_000_000
+    with TestClient(app_one) as c1, TestClient(app_two) as c2:
+        nid = c1.post("/api/v1/notebooks", json={"name": "Chunked Vercel"}).json()["id"]
+        base = f"/api/v1/notebooks/{nid}/sources/upload-sessions"
+        upload_id = c1.post(base, json={"name": "notes.txt", "size": len(content)}).json()["id"]
+        for idx, start in enumerate(range(0, len(content), part_size)):
+            target = c1 if idx % 2 == 0 else c2
+            part = content[start : start + part_size]
+            res = target.put(
+                f"{base}/{upload_id}/parts/{idx}",
+                files={"file": ("part", part, "application/octet-stream")},
+            )
+            assert res.status_code == 200
+        complete = c2.post(f"{base}/{upload_id}/complete")
+        assert complete.status_code == 202
+        sid = complete.json()["source"]["id"]
+        assert c1.get(f"/api/v1/sources/{sid}/file").content == content

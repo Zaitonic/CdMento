@@ -74,38 +74,70 @@ class FileStorage:
             raise ValueError("Invalid storage key")
         return path
 
+    def _put_repository(self, key, data):
+        owner, identifier = self._repository_location(key)
+        self.repository.put(
+            owner,
+            "file_payloads",
+            {
+                "id": identifier,
+                "key": key,
+                "data": base64.b64encode(data).decode("ascii"),
+            },
+        )
+
+    def _get_repository(self, key):
+        owner, identifier = self._repository_location(key)
+        payload = self.repository.get(owner, "file_payloads", identifier)
+        if not payload or payload.get("key") != key:
+            raise FileNotFoundError(key)
+        return base64.b64decode(payload["data"], validate=True)
+
+    def _delete_repository(self, key):
+        owner, identifier = self._repository_location(key)
+        self.repository.delete(owner, "file_payloads", identifier)
+
     def put(self, key, data, content_type="application/octet-stream"):
         self._require_persistent_storage()
         try:
             if self.bucket:
-                self.bucket.blob(key).upload_from_string(data, content_type=content_type)
-            elif self.use_vercel_blob:
-                _blob_call(
-                    "put_blob",
-                    key,
-                    data,
-                    access="private",
-                    content_type=content_type,
-                    allow_overwrite=True,
-                )
-            elif self.repository:
-                owner, identifier = self._repository_location(key)
-                self.repository.put(
-                    owner,
-                    "file_payloads",
-                    {
-                        "id": identifier,
-                        "key": key,
-                        "data": base64.b64encode(data).decode("ascii"),
-                    },
-                )
+                try:
+                    self.bucket.blob(key).upload_from_string(
+                        data, content_type=content_type
+                    )
+                    return
+                except Exception:
+                    if not self.repository:
+                        raise
+                    self._put_repository(key, data)
+                    return
+            if self.use_vercel_blob:
+                try:
+                    _blob_call(
+                        "put_blob",
+                        key,
+                        data,
+                        access="private",
+                        content_type=content_type,
+                        allow_overwrite=True,
+                    )
+                    return
+                except Exception:
+                    if not self.repository:
+                        raise
+                    self._put_repository(key, data)
+                    return
+            if self.repository:
+                self._put_repository(key, data)
             else:
                 path = self.local_path(key)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(data)
         except StorageUnavailable:
             raise
-        except Exception:
+        except Exception as error:
+            if type(error).__name__ == "ResourceExhausted":
+                raise
             raise StorageUnavailable(
                 "Persistent file storage is unavailable. Check Firebase Storage or Vercel Blob configuration."
             ) from None
@@ -114,21 +146,29 @@ class FileStorage:
         self._require_persistent_storage()
         try:
             if self.bucket:
-                return self.bucket.blob(key).download_as_bytes()
+                try:
+                    return self.bucket.blob(key).download_as_bytes()
+                except Exception:
+                    if not self.repository:
+                        raise
+                    return self._get_repository(key)
             if self.use_vercel_blob:
-                return _blob_call("get_blob", key, access="private").body
+                try:
+                    return _blob_call("get_blob", key, access="private").body
+                except Exception:
+                    if not self.repository:
+                        raise
+                    return self._get_repository(key)
             if self.repository:
-                owner, identifier = self._repository_location(key)
-                payload = self.repository.get(owner, "file_payloads", identifier)
-                if not payload or payload.get("key") != key:
-                    raise FileNotFoundError(key)
-                return base64.b64decode(payload["data"], validate=True)
+                return self._get_repository(key)
             return self.local_path(key).read_bytes()
         except FileNotFoundError:
             raise
         except StorageUnavailable:
             raise
-        except Exception:
+        except Exception as error:
+            if type(error).__name__ == "ResourceExhausted":
+                raise
             raise StorageUnavailable(
                 "Persistent file storage is unavailable. Check Firebase Storage or Vercel Blob configuration."
             ) from None
@@ -137,19 +177,28 @@ class FileStorage:
         self._require_persistent_storage()
         try:
             if self.bucket:
-                blob = self.bucket.blob(key)
-                if blob.exists():
-                    blob.delete()
+                try:
+                    blob = self.bucket.blob(key)
+                    if blob.exists():
+                        blob.delete()
+                except Exception:
+                    if not self.repository:
+                        raise
             elif self.use_vercel_blob:
-                _blob_call("delete_blob", key)
-            elif self.repository:
-                owner, identifier = self._repository_location(key)
-                self.repository.delete(owner, "file_payloads", identifier)
-            else:
+                try:
+                    _blob_call("delete_blob", key)
+                except Exception:
+                    if not self.repository:
+                        raise
+            if self.repository:
+                self._delete_repository(key)
+            elif not self.bucket and not self.use_vercel_blob:
                 self.local_path(key).unlink(missing_ok=True)
         except StorageUnavailable:
             raise
-        except Exception:
+        except Exception as error:
+            if type(error).__name__ == "ResourceExhausted":
+                raise
             raise StorageUnavailable(
                 "Persistent file storage is unavailable. Check Firebase Storage or Vercel Blob configuration."
             ) from None
