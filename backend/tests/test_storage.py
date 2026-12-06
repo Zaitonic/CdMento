@@ -3,6 +3,7 @@ import types
 import pytest
 
 from backend.storage import FileStorage, StorageUnavailable
+from backend.repository import Repository
 
 
 class _Result:
@@ -92,6 +93,26 @@ def test_vercel_never_falls_back_to_local_filesystem(monkeypatch, tmp_path):
         storage.put("users/a/source.txt", b"text")
 
     assert not storage.root.exists()
+
+
+def test_vercel_uses_firestore_repository_when_blob_is_not_configured(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.delenv("BLOB_READ_WRITE_TOKEN", raising=False)
+    repository = Repository(tmp_path)
+    first = FileStorage(tmp_path, repository=repository)
+    second = FileStorage(tmp_path, repository=repository)
+    key = "users/alice/sources/source-1/original.txt"
+    data = b"x" * 3_100_000
+
+    first.put(key, data)
+
+    assert second.get(key) == data
+    second.delete(key)
+    with pytest.raises(FileNotFoundError):
+        first.get(key)
+    assert not first.root.exists()
 
 
 def test_vercel_blob_errors_are_reported_without_upstream_details(

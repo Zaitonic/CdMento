@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import hashlib
 import inspect
 import os
 from pathlib import Path
@@ -38,19 +40,33 @@ def _blob_call(name, *args, **kwargs):
 
 
 class FileStorage:
-    def __init__(self, directory: Path, bucket=None, use_vercel_blob=False):
+    def __init__(
+        self, directory: Path, bucket=None, use_vercel_blob=False, repository=None
+    ):
         self.root = (directory / "uploads").resolve()
         self.vercel = os.getenv("VERCEL") == "1"
-        if not bucket and not use_vercel_blob and not self.vercel:
+        if not bucket and not use_vercel_blob and not repository and not self.vercel:
             self.root.mkdir(parents=True, exist_ok=True)
         self.bucket = bucket
         self.use_vercel_blob = use_vercel_blob
+        self.repository = repository
 
     def _require_persistent_storage(self):
-        if self.vercel and not self.bucket and not self.use_vercel_blob:
+        if (
+            self.vercel
+            and not self.bucket
+            and not self.use_vercel_blob
+            and not self.repository
+        ):
             raise StorageUnavailable(
                 "Persistent file storage is unavailable. Configure Firebase Storage or Vercel Blob for this deployment."
             )
+
+    def _repository_location(self, key):
+        parts = key.split("/")
+        if len(parts) < 3 or parts[0] not in ("tmp", "users"):
+            raise StorageUnavailable("Persistent file storage is unavailable.")
+        return parts[1], hashlib.sha256(key.encode()).hexdigest()
 
     def local_path(self, key):
         path = (self.root / key).resolve()
@@ -72,6 +88,17 @@ class FileStorage:
                     content_type=content_type,
                     allow_overwrite=True,
                 )
+            elif self.repository:
+                owner, identifier = self._repository_location(key)
+                self.repository.put(
+                    owner,
+                    "file_payloads",
+                    {
+                        "id": identifier,
+                        "key": key,
+                        "data": base64.b64encode(data).decode("ascii"),
+                    },
+                )
             else:
                 path = self.local_path(key)
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -90,6 +117,12 @@ class FileStorage:
                 return self.bucket.blob(key).download_as_bytes()
             if self.use_vercel_blob:
                 return _blob_call("get_blob", key, access="private").body
+            if self.repository:
+                owner, identifier = self._repository_location(key)
+                payload = self.repository.get(owner, "file_payloads", identifier)
+                if not payload or payload.get("key") != key:
+                    raise FileNotFoundError(key)
+                return base64.b64decode(payload["data"], validate=True)
             return self.local_path(key).read_bytes()
         except FileNotFoundError:
             raise
@@ -109,6 +142,9 @@ class FileStorage:
                     blob.delete()
             elif self.use_vercel_blob:
                 _blob_call("delete_blob", key)
+            elif self.repository:
+                owner, identifier = self._repository_location(key)
+                self.repository.delete(owner, "file_payloads", identifier)
             else:
                 self.local_path(key).unlink(missing_ok=True)
         except StorageUnavailable:

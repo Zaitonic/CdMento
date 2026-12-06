@@ -63,7 +63,13 @@ def create_services(config):
             )
         if config.data_backend == "firestore":
             if config.firebase_storage_bucket:
-                bucket = storage.bucket()
+                try:
+                    bucket = storage.bucket()
+                except Exception as error:
+                    logging.getLogger("cdmento").warning(
+                        "Firebase Storage unavailable (%s); using Firestore file storage",
+                        type(error).__name__,
+                    )
             repo = FirestoreRepository(firestore.client(), bucket)
         else:
             repo = Repository(config.data_dir)
@@ -75,7 +81,11 @@ def create_services(config):
         FileStorage(
             config.data_dir,
             bucket,
-            use_vercel_blob=config.data_backend == "firestore",
+            use_vercel_blob=(
+                config.data_backend == "firestore"
+                and bool(os.getenv("BLOB_READ_WRITE_TOKEN"))
+            ),
+            repository=repo if config.data_backend == "firestore" else None,
         ),
         AIService(config, repo),
     )
@@ -3137,29 +3147,4 @@ def create_app(config=None, services=None):
     return app
 
 
-def _startup_error_app():
-    fallback = FastAPI(title="CdMento API", version="1.0.0")
-
-    @fallback.middleware("http")
-    async def report_unavailable(request, call_next):
-        return JSONResponse(
-            {
-                "error": "Backend configuration is incomplete. Check Firebase and authentication environment variables."
-            },
-            status_code=503,
-        )
-
-    return fallback
-
-
-def _load_app():
-    try:
-        return create_app()
-    except Exception as error:
-        logging.getLogger("cdmento").error(
-            "FastAPI startup failed (%s)", type(error).__name__
-        )
-        return _startup_error_app()
-
-
-app = _load_app()
+app = create_app()
