@@ -1,6 +1,6 @@
 import { api } from "./api";
 
-const partSize = 3_500_000;
+const partSize = 3_000_000;
 
 export async function uploadSource(
   file: File,
@@ -33,9 +33,13 @@ export async function uploadSource(
       60_000,
     );
   } catch (error) {
-    await api(`/notebooks/${notebook}/sources/upload-sessions/${session.id}`, {
-      method: "DELETE",
-    }).catch(() => {});
+    await api(
+      `/notebooks/${notebook}/sources/upload-sessions/${session.id}`,
+      {
+        method: "DELETE",
+      },
+      5_000,
+    ).catch(() => {});
     throw error;
   }
 }

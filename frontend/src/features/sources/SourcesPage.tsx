@@ -168,10 +168,7 @@ export default function SourcesPage({
       } else {
         toast.error(e.message);
       }
-      await useStore
-        .getState()
-        .refresh()
-        .catch(() => {});
+      void useStore.getState().refresh().catch(() => {});
       return false;
     } finally {
       setUploading(false);

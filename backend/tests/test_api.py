@@ -312,6 +312,169 @@ def test_resumable_word_upload_completes_and_extracts(env):
     assert services.storage.get(stored["storage_key"]) == data
 
 
+def test_vercel_small_upload_formats_return_json_and_use_shared_storage(
+    monkeypatch, tmp_path
+):
+    from types import SimpleNamespace
+
+    from backend import storage as storage_module
+
+    monkeypatch.setenv("VERCEL", "1")
+    stored_blobs = {}
+
+    class BlobResult:
+        def __init__(self, body):
+            self.body = body
+
+    blob_api = SimpleNamespace(
+        put_blob=lambda key, data, **kwargs: stored_blobs.__setitem__(key, bytes(data)),
+        get_blob=lambda key, **kwargs: BlobResult(stored_blobs[key]),
+        delete_blob=lambda key: stored_blobs.pop(key, None),
+    )
+    monkeypatch.setattr(storage_module, "_blob_api", lambda: blob_api)
+    config = Settings(
+        _env_file=None,
+        data_dir=tmp_path,
+        worker_enabled=False,
+        auth_mode="local",
+        data_backend="sqlite",
+    )
+    services = Services(
+        config,
+        Repository(tmp_path),
+        FileStorage(tmp_path, use_vercel_blob=True),
+        FakeAI(),
+    )
+    app = create_app(services=services)
+
+    def test_identity(request: Request):
+        return request.headers.get("X-Test-User", "alice")
+
+    app.dependency_overrides[user] = test_identity
+
+    pdf = PdfWriter()
+    pdf.add_blank_page(width=72, height=72)
+    pdf_buffer = io.BytesIO()
+    pdf.write(pdf_buffer)
+    docx = Document()
+    docx.add_paragraph("A small document stored outside the function instance.")
+    docx_buffer = io.BytesIO()
+    docx.save(docx_buffer)
+    samples = [
+        ("small.txt", b"A small text upload."),
+        ("small.pdf", pdf_buffer.getvalue()),
+        ("small.docx", docx_buffer.getvalue()),
+    ]
+
+    with TestClient(app) as client:
+        created = client.post("/api/v1/notebooks", json={"name": "Uploads"})
+        assert created.status_code == 201, created.json()
+        notebook = created.json()
+        for name, content in samples:
+            response = client.post(
+                f"/api/v1/notebooks/{notebook['id']}/sources",
+                files={"file": (name, content)},
+            )
+            assert response.status_code == 202
+            assert response.headers["content-type"].startswith("application/json")
+            source = services.repo.list("alice", "sources")[-1]
+            assert services.storage.get(source["storage_key"]) == content
+
+
+def test_vercel_chunked_upload_over_four_mb_survives_separate_requests(
+    monkeypatch, tmp_path
+):
+    from types import SimpleNamespace
+
+    from backend import storage as storage_module
+
+    monkeypatch.setenv("VERCEL", "1")
+    stored_blobs = {}
+
+    class BlobResult:
+        def __init__(self, body):
+            self.body = body
+
+    blob_api = SimpleNamespace(
+        put_blob=lambda key, data, **kwargs: stored_blobs.__setitem__(key, bytes(data)),
+        get_blob=lambda key, **kwargs: BlobResult(stored_blobs[key]),
+        delete_blob=lambda key: stored_blobs.pop(key, None),
+    )
+    monkeypatch.setattr(storage_module, "_blob_api", lambda: blob_api)
+    config = Settings(
+        _env_file=None,
+        data_dir=tmp_path,
+        worker_enabled=False,
+        auth_mode="local",
+        data_backend="sqlite",
+    )
+    services = Services(
+        config,
+        Repository(tmp_path),
+        FileStorage(tmp_path, use_vercel_blob=True),
+        FakeAI(),
+    )
+    app = create_app(services=services)
+
+    def test_identity(request: Request):
+        return request.headers.get("X-Test-User", "alice")
+
+    app.dependency_overrides[user] = test_identity
+    content = b"Cell structure and function. " + b"x" * 4_100_000
+    part_size = 3_000_000
+
+    with TestClient(app) as client:
+        created = client.post("/api/v1/notebooks", json={"name": "Large upload"})
+        assert created.status_code == 201, created.json()
+        notebook = created.json()
+        base = f"/api/v1/notebooks/{notebook['id']}/sources/upload-sessions"
+        session = client.post(
+            base, json={"name": "large.txt", "size": len(content)}
+        )
+        assert session.status_code == 201
+        upload_id = session.json()["id"]
+        count = (len(content) + part_size - 1) // part_size
+        for index in range(count):
+            part = content[index * part_size : (index + 1) * part_size]
+            response = client.put(
+                f"{base}/{upload_id}/parts/{index}",
+                files={"file": ("part", part, "application/octet-stream")},
+            )
+            assert response.status_code == 200
+            assert response.headers["content-type"].startswith("application/json")
+
+        complete = client.post(f"{base}/{upload_id}/complete")
+        assert complete.status_code == 202
+        assert complete.headers["content-type"].startswith("application/json")
+        source = services.repo.get("alice", "sources", complete.json()["source"]["id"])
+        assert services.storage.get(source["storage_key"]) == content
+        assert not any("source-uploads" in key for key in stored_blobs)
+
+
+def test_vercel_upload_reports_missing_shared_storage_as_json_and_keeps_session(
+    env, monkeypatch
+):
+    client, services, _ = env
+    monkeypatch.setenv("VERCEL", "1")
+    services.storage = FileStorage(services.settings.data_dir)
+    notebook = client.post("/api/v1/notebooks", json={"name": "Storage error"}).json()
+    base = f"/api/v1/notebooks/{notebook['id']}/sources/upload-sessions"
+    content = b"retry me"
+    session = client.post(
+        base, json={"name": "notes.txt", "size": len(content)}
+    ).json()
+
+    response = client.put(
+        f"{base}/{session['id']}/parts/0",
+        files={"file": ("part", content, "application/octet-stream")},
+    )
+
+    assert response.status_code == 503
+    assert response.headers["content-type"].startswith("application/json")
+    assert "Configure Firebase Storage or Vercel Blob" in response.json()["error"]
+    assert services.repo.get("alice", "upload_sessions", session["id"])["parts"] == []
+
+
 
 def test_chat_uses_owned_sources_and_persists(env):
     client, services, _ = env

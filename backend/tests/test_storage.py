@@ -1,7 +1,8 @@
 import sys
 import types
+import pytest
 
-from backend.storage import FileStorage
+from backend.storage import FileStorage, StorageUnavailable
 
 
 class _Result:
@@ -81,3 +82,33 @@ def test_local_storage_round_trip(tmp_path):
     assert storage.get("users/a/sources/1/original.docx") == b"docx bytes"
     storage.delete("users/a/sources/1/original.docx")
     assert not storage.local_path("users/a/sources/1/original.docx").exists()
+
+
+def test_vercel_never_falls_back_to_local_filesystem(monkeypatch, tmp_path):
+    monkeypatch.setenv("VERCEL", "1")
+    storage = FileStorage(tmp_path)
+
+    with pytest.raises(StorageUnavailable, match="Persistent file storage"):
+        storage.put("users/a/source.txt", b"text")
+
+    assert not storage.root.exists()
+
+
+def test_vercel_blob_errors_are_reported_without_upstream_details(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setattr(
+        "backend.storage._blob_api",
+        lambda: types.SimpleNamespace(
+            put_blob=lambda *args, **kwargs: (_ for _ in ()).throw(
+                RuntimeError("upstream detail")
+            )
+        ),
+    )
+    storage = FileStorage(tmp_path, use_vercel_blob=True)
+
+    with pytest.raises(StorageUnavailable) as error:
+        storage.put("tmp/a/0", b"part")
+
+    assert "upstream detail" not in str(error.value)

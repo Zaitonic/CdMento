@@ -160,3 +160,25 @@ it("preserves pasted text if the upload fails", async () => {
     (screen.getByLabelText("Study material") as HTMLTextAreaElement).value,
   ).toBe("Keep this draft.");
 });
+it("re-enables uploads if refreshing workspace state stalls after an error", async () => {
+  vi.mocked(api).mockImplementation(async (path) => {
+    if (path.endsWith("/upload-sessions")) return { id: "upload-test" };
+    if (path.includes("/parts/")) throw new Error("Upload failed");
+    return path === "/ai/status"
+      ? { configured: false, free_only: true, providers: [] }
+      : [];
+  });
+  useStore.setState({ refresh: vi.fn(() => new Promise<void>(() => {})) });
+  const user = userEvent.setup();
+  render(<MemoryRouter><SourcesPage /></MemoryRouter>);
+  await user.upload(
+    screen.getByLabelText("Upload source files"),
+    new File(["notes"], "notes.txt", { type: "text/plain" }),
+  );
+
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Upload files" }).hasAttribute("disabled"),
+    ).toBe(false),
+  );
+});

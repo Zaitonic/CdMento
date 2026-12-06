@@ -60,12 +60,28 @@ export async function api<T = any>(
   try {
     data = await response.json();
   } catch {
-    const message = [502, 503, 504].includes(response.status)
-      ? "The AI service timed out or is temporarily unreachable. Please retry."
-      : typeof window !== "undefined" &&
-          ["localhost", "127.0.0.1", "::1"].includes(window.location.hostname)
-        ? "Cannot reach the Python API. Start npm run dev:all."
-        : "The service returned an unreadable response. Please retry.";
+    const isUpload =
+      path.includes("/sources/upload-sessions") ||
+      /^\/notebooks\/[^/]+\/sources$/.test(path);
+    let message = "The service returned an unreadable response. Please retry.";
+    if (response.status === 413) {
+      message = isUpload
+        ? "The upload request is too large for the server. Try a smaller file or split it."
+        : "The request is too large. Reduce its size and retry.";
+    } else if (response.status === 500) {
+      message = isUpload
+        ? "Upload service error. Please retry."
+        : "The service encountered an error. Please retry.";
+    } else if (isUpload && response.status === 504) {
+      message = "Upload timed out. Check your connection and retry.";
+    } else if ([502, 503, 504].includes(response.status)) {
+      message = "The service timed out or is temporarily unreachable. Please retry.";
+    } else if (
+      typeof window !== "undefined" &&
+      ["localhost", "127.0.0.1", "::1"].includes(window.location.hostname)
+    ) {
+      message = "Cannot reach the Python API. Start npm run dev:all.";
+    }
     throw new ApiError(message, response.status);
   }
   if (!response.ok)

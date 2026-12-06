@@ -61,8 +61,32 @@ describe("non-JSON API failures", () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("Gateway error", { status })));
 
     await expect(api("/notebooks/example/generations", {}, 1000)).rejects.toMatchObject({
-      message: "The AI service timed out or is temporarily unreachable. Please retry.",
+      message: "The service timed out or is temporarily unreachable. Please retry.",
       status,
+    });
+  });
+
+  it.each([
+    { status: 413, message: "The upload request is too large for the server." },
+    { status: 500, message: "Upload service error." },
+    { status: 504, message: "Upload timed out." },
+  ])("shows a clear upload message for an HTML $status response", async ({ status, message }) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("Gateway error", { status })));
+
+    await expect(
+      api("/notebooks/example/sources/upload-sessions/upload-1/complete", {}, 1000),
+    ).rejects.toMatchObject({
+      message: expect.stringContaining(message),
+      status,
+    });
+  });
+
+  it("shows a service error for non-JSON 500 responses outside uploads", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("Internal error", { status: 500 })));
+
+    await expect(api("/artifacts/reviewer-1/save-note", {}, 1000)).rejects.toMatchObject({
+      message: "The service encountered an error. Please retry.",
+      status: 500,
     });
   });
 });

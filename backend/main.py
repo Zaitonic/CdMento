@@ -25,7 +25,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from fsrs import Scheduler, Card, Rating
 from .config import settings
 from .repository import Repository, FirestoreRepository, Conflict
-from .storage import FileStorage
+from .storage import FileStorage, StorageUnavailable
 from .ai import AIService, extractive_brief
 from .services import Services, now, identifier
 from . import schemas as S
@@ -305,6 +305,10 @@ def create_app(config=None, services=None):
     @app.exception_handler(Conflict)
     async def conflict_error(request, error):
         return JSONResponse({"error": str(error)}, status_code=409)
+
+    @app.exception_handler(StorageUnavailable)
+    async def storage_error(request, error):
+        return JSONResponse({"error": str(error)}, status_code=503)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, error):
@@ -1685,7 +1689,7 @@ def create_app(config=None, services=None):
         session = owned(owner, "upload_sessions", upload_id)
         if session["notebook"] != nid:
             raise HTTPException(404, "This upload does not exist.")
-        chunk_size = 3_500_000
+        chunk_size = 3_000_000
         count = (session["size"] + chunk_size - 1) // chunk_size
         if part_index < 0 or part_index >= count:
             raise HTTPException(400, "This upload part is invalid.")
@@ -1709,7 +1713,7 @@ def create_app(config=None, services=None):
         session = owned(owner, "upload_sessions", upload_id)
         if session["notebook"] != nid:
             raise HTTPException(404, "This upload does not exist.")
-        chunk_size = 3_500_000
+        chunk_size = 3_000_000
         count = (session["size"] + chunk_size - 1) // chunk_size
         if session.get("parts") != list(range(count)):
             raise HTTPException(409, "Some file parts are missing. Retry the upload.")
@@ -1734,10 +1738,10 @@ def create_app(config=None, services=None):
             ),
             None,
         )
-        for key in keys:
-            service.storage.delete(key)
-        repo.delete(owner, "upload_sessions", upload_id)
         if existing:
+            for key in keys:
+                service.storage.delete(key)
+            repo.delete(owner, "upload_sessions", upload_id)
             return {"source": public_source(existing), "duplicate": True}
         sid = identifier()
         extension = session["type"]
@@ -1767,6 +1771,9 @@ def create_app(config=None, services=None):
             },
         )
         job = service.enqueue(owner, "ingest", notebook=nid, source_id=sid)
+        for part_key in keys:
+            service.storage.delete(part_key)
+        repo.delete(owner, "upload_sessions", upload_id)
         return {"source": public_source(source), "job_id": job["id"]}
 
     @app.delete("/api/v1/notebooks/{nid}/sources/upload-sessions/{upload_id}", status_code=204)

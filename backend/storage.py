@@ -1,6 +1,11 @@
 import asyncio
 import inspect
+import os
 from pathlib import Path
+
+
+class StorageUnavailable(RuntimeError):
+    """Persistent upload storage is missing or could not be reached."""
 
 
 def _blob_api():
@@ -35,10 +40,17 @@ def _blob_call(name, *args, **kwargs):
 class FileStorage:
     def __init__(self, directory: Path, bucket=None, use_vercel_blob=False):
         self.root = (directory / "uploads").resolve()
-        if not bucket and not use_vercel_blob:
+        self.vercel = os.getenv("VERCEL") == "1"
+        if not bucket and not use_vercel_blob and not self.vercel:
             self.root.mkdir(parents=True, exist_ok=True)
         self.bucket = bucket
         self.use_vercel_blob = use_vercel_blob
+
+    def _require_persistent_storage(self):
+        if self.vercel and not self.bucket and not self.use_vercel_blob:
+            raise StorageUnavailable(
+                "Persistent file storage is unavailable. Configure Firebase Storage or Vercel Blob for this deployment."
+            )
 
     def local_path(self, key):
         path = (self.root / key).resolve()
@@ -47,35 +59,61 @@ class FileStorage:
         return path
 
     def put(self, key, data, content_type="application/octet-stream"):
-        if self.bucket:
-            self.bucket.blob(key).upload_from_string(data, content_type=content_type)
-        elif self.use_vercel_blob:
-            _blob_call(
-                "put_blob",
-                key,
-                data,
-                access="private",
-                content_type=content_type,
-                allow_overwrite=True,
-            )
-        else:
-            path = self.local_path(key)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
+        self._require_persistent_storage()
+        try:
+            if self.bucket:
+                self.bucket.blob(key).upload_from_string(data, content_type=content_type)
+            elif self.use_vercel_blob:
+                _blob_call(
+                    "put_blob",
+                    key,
+                    data,
+                    access="private",
+                    content_type=content_type,
+                    allow_overwrite=True,
+                )
+            else:
+                path = self.local_path(key)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+        except StorageUnavailable:
+            raise
+        except Exception:
+            raise StorageUnavailable(
+                "Persistent file storage is unavailable. Check Firebase Storage or Vercel Blob configuration."
+            ) from None
 
     def get(self, key):
-        if self.bucket:
-            return self.bucket.blob(key).download_as_bytes()
-        if self.use_vercel_blob:
-            return _blob_call("get_blob", key, access="private").body
-        return self.local_path(key).read_bytes()
+        self._require_persistent_storage()
+        try:
+            if self.bucket:
+                return self.bucket.blob(key).download_as_bytes()
+            if self.use_vercel_blob:
+                return _blob_call("get_blob", key, access="private").body
+            return self.local_path(key).read_bytes()
+        except FileNotFoundError:
+            raise
+        except StorageUnavailable:
+            raise
+        except Exception:
+            raise StorageUnavailable(
+                "Persistent file storage is unavailable. Check Firebase Storage or Vercel Blob configuration."
+            ) from None
 
     def delete(self, key):
-        if self.bucket:
-            blob = self.bucket.blob(key)
-            if blob.exists():
-                blob.delete()
-        elif self.use_vercel_blob:
-            _blob_call("delete_blob", key)
-        else:
-            self.local_path(key).unlink(missing_ok=True)
+        self._require_persistent_storage()
+        try:
+            if self.bucket:
+                blob = self.bucket.blob(key)
+                if blob.exists():
+                    blob.delete()
+            elif self.use_vercel_blob:
+                _blob_call("delete_blob", key)
+            else:
+                self.local_path(key).unlink(missing_ok=True)
+        except StorageUnavailable:
+            raise
+        except Exception:
+            raise StorageUnavailable(
+                "Persistent file storage is unavailable. Check Firebase Storage or Vercel Blob configuration."
+            ) from None
