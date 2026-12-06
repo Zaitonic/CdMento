@@ -212,7 +212,7 @@ def test_router_pins_model_and_honors_permission_and_retry(tmp_path):
     gateway.permission_check = lambda provider: provider == "freellmapi"
     with pytest.raises(AIUnavailable):
         gateway.complete(GroundedAnswer, "system", "question")
-    assert len(calls) == 2
+    assert len(calls) == 3
     assert gateway.status()["providers"][0]["retry_at"] == 1060
     assert "router-secret" not in json.dumps(gateway.status())
 

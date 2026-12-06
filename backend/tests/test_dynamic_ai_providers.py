@@ -73,10 +73,10 @@ def test_dynamic_provider_failover_cools_down_429_and_skips_it(tmp_path):
     gateway = Gateway(cfg, Repository(tmp_path), transport=httpx.MockTransport(handler))
     assert gateway.complete(GroundedAnswer, "JSON", "question")["_ai"]["provider"] == "second"
     assert gateway.complete(GroundedAnswer, "JSON", "question")["_ai"]["provider"] == "second"
-    assert calls == ["first.test", "second.test", "second.test"]
+    assert calls == ["first.test", "first.test", "second.test", "second.test"]
 
 
-def test_invalid_json_response_fails_over(tmp_path):
+def test_invalid_json_response_is_repaired_before_failover(tmp_path):
     calls = []
 
     def handler(request):
@@ -91,5 +91,6 @@ def test_invalid_json_response_fails_over(tmp_path):
         ]),
     )
     gateway = Gateway(cfg, Repository(tmp_path), transport=httpx.MockTransport(handler))
-    assert gateway.complete(GroundedAnswer, "JSON", "question")["_ai"]["provider"] == "good-output"
+    assert gateway.complete(GroundedAnswer, "JSON", "question")["_ai"]["provider"] == "bad-output"
+    assert calls == ["bad.test", "bad.test"]
     assert "secret" not in json.dumps(gateway.status())

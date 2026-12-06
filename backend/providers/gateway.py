@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import os
+import random
 import re
 import ssl
 import threading
@@ -488,7 +489,10 @@ class Gateway:
             existing.add(extra.name)
         order = [name.strip() for name in settings.ai_provider_order.split(",") if name.strip()]
         if not order:
-            order = ["numes", "cloudflare", "freellmapi", "groq", "openrouter"]
+            order = [
+                "numes", "cloudflare", "freellmapi", "groq", "openrouter",
+                "gemini", "cerebras", "nvidia",
+            ]
         if any(provider.name == "numes" for provider in self.providers):
             order = ["numes", *(name for name in order if name != "numes")]
         if order:
@@ -808,12 +812,113 @@ class Gateway:
         retry = []
         invalid_output = False
         started = self.clock()
-        attempts = 0
+        deadline = started + min(48, self.settings.ai_request_timeout_seconds)
         providers = [p for p in self.providers if not check or check(p.name)]
-        attempt_limit = max(len(providers), self.settings.ai_max_failover_attempts)
+
+        def remaining_seconds():
+            return deadline - self.clock()
+
+        def send(provider, request_prompt, category):
+            """One provider call plus at most one short retry for transient failures."""
+            for attempt in range(1, 3):
+                remaining = remaining_seconds()
+                if remaining <= 0.5:
+                    log.info(
+                        "AI retry telemetry provider=%s attempt=%s category=deadline_cutoff",
+                        provider.name,
+                        attempt,
+                    )
+                    return None
+                try:
+                    response = self.request(
+                        provider,
+                        instructions,
+                        request_prompt,
+                        schema,
+                        max_tokens,
+                        timeout_seconds=max(1, min(provider.timeout_seconds, remaining)),
+                    )
+                except httpx.TimeoutException:
+                    failure_category = "timeout"
+                    response = None
+                except httpx.HTTPError:
+                    failure_category = "timeout"
+                    response = None
+                else:
+                    failure_category = category
+                    if response.status_code in (401, 403):
+                        log.info(
+                            "AI retry telemetry provider=%s attempt=%s category=auth retry=false",
+                            provider.name,
+                            attempt,
+                        )
+                        return response
+                    if response.status_code not in (408, 429, 500, 502, 503, 504):
+                        return response
+                    failure_category = "rate_limit" if response.status_code == 429 else "timeout"
+                    retry_after = self.retry_seconds(response)
+                    # Honor Retry-After only when it fits inside the short retry window.
+                    wait = retry_after if retry_after <= 3 else 0.15 * (2 ** (attempt - 1)) + random.uniform(0, 0.1)
+                if attempt == 2 or remaining_seconds() <= 0.5:
+                    log.info(
+                        "AI retry telemetry provider=%s attempt=%s category=%s retry=false",
+                        provider.name,
+                        attempt,
+                        failure_category,
+                    )
+                    log.warning(
+                        "AI provider %s transient failure category=%s; trying next provider",
+                        provider.name,
+                        failure_category,
+                    )
+                    return response
+                if response is None:
+                    wait = 0.15 * (2 ** (attempt - 1)) + random.uniform(0, 0.1)
+                if wait >= remaining_seconds():
+                    log.info(
+                        "AI retry telemetry provider=%s attempt=%s category=deadline_cutoff",
+                        provider.name,
+                        attempt,
+                    )
+                    return response
+                log.info(
+                    "AI retry telemetry provider=%s attempt=%s category=%s retry=true",
+                    provider.name,
+                    attempt,
+                    failure_category,
+                )
+                time.sleep(wait)
+            return None
+
+        def parse_and_validate(response):
+            stage = "provider response"
+            try:
+                data = response.json()
+                choice = data["choices"][0]
+                if choice.get("finish_reason") == "content_filter":
+                    raise AIRefused(
+                        "The provider declined this request. Try a different study question."
+                    )
+                if choice.get("finish_reason") != "stop":
+                    raise ValueError("Incomplete answer")
+                raw = choice["message"]["content"]
+                if not raw or not raw.strip():
+                    raise ValueError("Empty model response")
+                stage = "json parsing"
+                parsed = normalize_structured_output(schema, parse_json_object(raw))
+                stage = "schema validation"
+                result = schema.model_validate(parsed).model_dump()
+                if validate:
+                    stage = "source validation"
+                    validate(result)
+                return result, stage, None
+            except AIRefused:
+                raise
+            except (ValueError, ValidationError, KeyError, IndexError, TypeError) as error:
+                return None, stage, error
+
         for p in providers:
-            remaining = self.settings.ai_request_timeout_seconds - (self.clock() - started)
-            if attempts >= attempt_limit or remaining <= 0:
+            if remaining_seconds() <= 0.5:
                 break
             with self.lock:
                 if not self.reserve(p):
@@ -827,30 +932,9 @@ class Gateway:
                     )
                     continue
             provider_started = self.clock()
-            try:
-                attempts += 1
-                response = self.request(
-                    p,
-                    instructions,
-                    prompt,
-                    schema,
-                    max_tokens,
-                    timeout_seconds=max(
-                        1,
-                        min(p.timeout_seconds, remaining),
-                    ),
-                )
-            except httpx.HTTPError as error:
-                log.warning(
-                    "AI provider %s network failure (%s); trying next provider",
-                    p.name,
-                    type(error).__name__,
-                )
-                self.record_health(
-                    p,
-                    latency_ms=round((self.clock() - provider_started) * 1000),
-                    failure="network",
-                )
+            response = send(p, prompt, "network")
+            if response is None:
+                self.record_health(p, latency_ms=round((self.clock() - provider_started) * 1000), failure="network")
                 self.cooldown(p, 60, reason="network")
                 retry.append(60)
                 continue
@@ -864,7 +948,7 @@ class Gateway:
                 self.cooldown(p, 300, reason="authentication")
                 retry.append(300)
                 continue
-            if response.status_code == 429 or response.status_code >= 500:
+            if response.status_code in (408, 429, 500, 502, 503, 504):
                 seconds = min(60, self.retry_seconds(response))
                 failure = "quota" if response.status_code == 429 else "upstream"
                 log.warning(
@@ -887,37 +971,46 @@ class Gateway:
                 self.cooldown(p, 300, reason="upstream")
                 retry.append(300)
                 continue
-            validation_stage = "provider response"
-            try:
-                data = response.json()
-                choice = data["choices"][0]
-                if choice.get("finish_reason") == "content_filter":
-                    self.record_health(p, latency_ms=round((self.clock() - provider_started) * 1000), status=response.status_code)
-                    raise AIRefused(
-                        "The provider declined this request. Try a different study question."
+            repair_category = "parse"
+            for repair_attempt in range(2):
+                result, validation_stage, error = parse_and_validate(response)
+                if error is None:
+                    result["_ai"] = {"provider": p.name, "model": p.model}
+                    if repair_attempt:
+                        log.info(
+                            "AI retry telemetry provider=%s attempt=2 category=%s self_repair_succeeded=true",
+                            p.name,
+                            repair_category,
+                        )
+                    log.info("AI provider %s served request with HTTP 200", p.name)
+                    self.record_health(
+                        p,
+                        latency_ms=round((self.clock() - provider_started) * 1000),
+                        status=response.status_code,
                     )
-                if choice.get("finish_reason") != "stop":
-                    raise ValueError("Incomplete answer")
-                raw = choice["message"]["content"]
-                validation_stage = "json parsing"
-                parsed = normalize_structured_output(schema, parse_json_object(raw))
-                validation_stage = "schema validation"
-                result = schema.model_validate(parsed).model_dump()
-                if validate:
-                    validation_stage = "source validation"
-                    validate(result)
-                result["_ai"] = {"provider": p.name, "model": p.model}
-                log.info("AI provider %s served request with HTTP 200", p.name)
-                self.record_health(
-                    p,
-                    latency_ms=round((self.clock() - provider_started) * 1000),
-                    status=response.status_code,
-                )
-                return result
-            except AIRefused:
-                raise
-            except (ValueError, ValidationError, KeyError, IndexError, TypeError) as error:
+                    return result
                 invalid_output = True
+                if str(error) == "Empty model response" and repair_attempt == 0 and remaining_seconds() > 1:
+                    log.info(
+                        "AI retry telemetry provider=%s attempt=2 category=parse self_repair_succeeded=false empty_response_retry=true",
+                        p.name,
+                    )
+                    response = send(p, prompt, "parse")
+                    if response is not None and response.status_code == 200:
+                        continue
+                    if response is None:
+                        self.cooldown(p, 60, reason="network")
+                        retry.append(60)
+                        break
+                    if response.status_code in (401, 403):
+                        self.cooldown(p, 300, reason="authentication")
+                        retry.append(300)
+                        break
+                    if response.status_code in (408, 429, 500, 502, 503, 504):
+                        cooldown = min(60, self.retry_seconds(response))
+                        self.cooldown(p, cooldown, reason="quota" if response.status_code == 429 else "upstream")
+                        retry.append(cooldown)
+                        break
                 reason = (
                     "unsupported_source_reference"
                     if str(error) == "Unsupported source reference"
@@ -936,16 +1029,58 @@ class Gateway:
                         )
                     )
                     reason = "schema_validation"
+                repair_category = (
+                    "source_grounding"
+                    if "source" in validation_stage
+                    else "schema"
+                    if reason == "schema_validation"
+                    else "parse"
+                )
                 log.warning(
-                    "AI provider %s rejected structured output (stage=%s reason=%s fields=%s); trying next provider",
+                    "AI provider %s rejected structured output (stage=%s reason=%s fields=%s)",
                     p.name,
                     validation_stage,
                     reason,
                     fields,
                 )
+                if repair_attempt == 0 and remaining_seconds() > 1:
+                    repair_prompt = (
+                        f"{prompt}\n\nYour previous JSON response was rejected at {validation_stage}. "
+                        f"Validation summary: {reason}; invalid fields: {fields or 'response structure'}. "
+                        "Return a corrected JSON object matching the schema exactly. Preserve all required "
+                        "source/evidence grounding and use only the allowed IDs already listed in the prompt. "
+                        "Do not add explanation, markdown, or any ID not present in that allowed list."
+                    )
+                    log.info(
+                        "AI retry telemetry provider=%s attempt=2 category=%s self_repair_succeeded=false pending=true",
+                        p.name,
+                        repair_category,
+                    )
+                    response = send(p, repair_prompt, "parse")
+                    if response is not None and response.status_code == 200:
+                        continue
+                    if response is None:
+                        self.cooldown(p, 60, reason="network")
+                        retry.append(60)
+                        break
+                    if response.status_code in (401, 403):
+                        self.cooldown(p, 300, reason="authentication")
+                        retry.append(300)
+                        break
+                    if response.status_code in (408, 429, 500, 502, 503, 504):
+                        cooldown = min(60, self.retry_seconds(response))
+                        self.cooldown(p, cooldown, reason="quota" if response.status_code == 429 else "upstream")
+                        retry.append(cooldown)
+                        break
                 self.record_health(p, latency_ms=round((self.clock() - provider_started) * 1000), status=response.status_code, failure="invalid_output")
                 self.cooldown(p, 15, reason="invalid_output")
                 retry.append(15)
+                log.info(
+                    "AI retry telemetry provider=%s attempt=2 category=%s self_repair_succeeded=false",
+                    p.name,
+                    repair_category,
+                )
+                break
         if invalid_output:
             raise AIUnavailable(
                 "The AI response did not pass source or format checks. Your request is saved for another attempt.",

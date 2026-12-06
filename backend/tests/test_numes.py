@@ -173,7 +173,102 @@ def test_structured_schema_logs_field_paths_without_response_content(tmp_path, c
     assert "numes-test-secret" not in caplog.text
 
 
-@pytest.mark.parametrize("failure", ["429", "503", "timeout", "invalid_json"])
+def test_structured_output_is_repaired_once_before_failing_over(tmp_path):
+    requests = []
+
+    def handler(request):
+        payload = json.loads(request.content)
+        requests.append(payload)
+        if request.url.host == "api.numes.ai":
+            content = '{"answer":"missing required fields"}' if len(requests) == 1 else json.dumps(valid_answer())
+            return stream_response(content)
+        return httpx.Response(503)
+
+    gateway = Gateway(settings(tmp_path), Repository(tmp_path), httpx.MockTransport(handler))
+    result = gateway.complete(GroundedAnswer, "Return JSON", "question with allowed source-1")
+
+    assert result["_ai"]["provider"] == "numes"
+    assert len(requests) == 2
+    repair_prompt = requests[1]["messages"][1]["content"]
+    assert "Validation summary: schema_validation" in repair_prompt
+    assert "allowed IDs already listed" in repair_prompt
+    assert "numes-test-secret" not in repair_prompt
+
+
+def test_failed_source_grounding_repair_fails_over_without_accepting_unknown_ids(tmp_path):
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.host)
+        if request.url.host == "api.groq.com":
+            return httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(valid_answer())}}]},
+            )
+        return stream_response(json.dumps({**valid_answer(), "source_ids": ["invented"]}))
+
+    gateway = Gateway(
+        settings(tmp_path, groq_api_key="groq-test-secret"),
+        Repository(tmp_path),
+        httpx.MockTransport(handler),
+    )
+
+    def validate(value):
+        if not set(value["source_ids"]) <= {"source-1"}:
+            raise ValueError("Unsupported source reference")
+
+    result = gateway.complete(
+        GroundedAnswer,
+        "Return grounded JSON",
+        "Use only source-1",
+        validate=validate,
+    )
+
+    assert result["_ai"]["provider"] == "groq"
+    assert calls == ["api.numes.ai", "api.numes.ai", "api.groq.com"]
+    assert result["source_ids"] == ["source-1"]
+
+
+def test_auth_failure_skips_same_provider_retry_and_uses_backup(tmp_path):
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.host)
+        if request.url.host == "api.numes.ai":
+            return httpx.Response(401)
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(valid_answer())}}]},
+        )
+
+    cfg = settings(tmp_path, groq_api_key="groq-test-secret")
+    gateway = Gateway(cfg, Repository(tmp_path), httpx.MockTransport(handler))
+
+    assert gateway.complete(GroundedAnswer, "JSON", "question")["_ai"]["provider"] == "groq"
+    assert calls == ["api.numes.ai", "api.groq.com"]
+
+
+def test_deadline_stops_retries_before_budget_is_exhausted(tmp_path, monkeypatch):
+    now = [100.0]
+    cfg = settings(tmp_path, ai_request_timeout_seconds=5)
+    gateway = Gateway(cfg, Repository(tmp_path), clock=lambda: now[0])
+    calls = []
+
+    def slow_failure(provider, *args, **kwargs):
+        calls.append(provider.name)
+        now[0] += 4.8
+        return httpx.Response(503, headers={"Retry-After": "60"})
+
+    monkeypatch.setattr(gateway, "request", slow_failure)
+    monkeypatch.setattr("backend.providers.gateway.time.sleep", lambda _: None)
+
+    with pytest.raises(AIUnavailable):
+        gateway.complete(GroundedAnswer, "JSON", "question")
+
+    assert calls == ["numes"]
+
+
+@pytest.mark.parametrize("failure", ["408", "429", "500", "502", "503", "504", "timeout", "invalid_json"])
 def test_numes_provider_failures_fall_back_to_groq(tmp_path, failure, caplog):
     calls = []
 
@@ -202,10 +297,10 @@ def test_numes_provider_failures_fall_back_to_groq(tmp_path, failure, caplog):
     result = gateway.complete(GroundedAnswer, "Return JSON", "Explain variables.")
 
     assert result["_ai"]["provider"] == "groq"
-    assert calls == ["api.numes.ai", "api.groq.com"]
+    assert calls == ["api.numes.ai", "api.numes.ai", "api.groq.com"]
     assert "numes-test-secret" not in json.dumps(gateway.status())
     assert "AI provider numes" in caplog.text
-    if failure in {"429", "503"}:
+    if failure in {"408", "429", "500", "502", "503", "504"}:
         assert f"HTTP {failure}" in caplog.text
     assert "numes-test-secret" not in caplog.text
 
@@ -233,7 +328,10 @@ def test_failover_continues_after_first_backup_fails(tmp_path):
     result = gateway.complete(GroundedAnswer, "JSON", "question")
 
     assert result["_ai"]["provider"] == "openrouter"
-    assert calls == ["api.numes.ai", "api.groq.com", "openrouter.ai"]
+    assert calls == [
+        "api.numes.ai", "api.numes.ai", "api.groq.com", "api.groq.com",
+        "openrouter.ai",
+    ]
 
 
 def test_all_configured_providers_are_tried_even_above_attempt_setting(tmp_path):
@@ -268,7 +366,12 @@ def test_all_configured_providers_are_tried_even_above_attempt_setting(tmp_path)
     result = gateway.complete(GroundedAnswer, "JSON", "question")
 
     assert result["_ai"]["provider"] == "backup-5"
-    assert calls == ["api.numes.ai", *(f"backup-{index}.test" for index in range(6))]
+    assert calls == [
+        "api.numes.ai",
+        "api.numes.ai",
+        *(host for index in range(5) for host in [f"backup-{index}.test"] * 2),
+        "backup-5.test",
+    ]
 
 
 def test_all_providers_fail_before_capacity_wait_is_returned(tmp_path):
@@ -290,7 +393,10 @@ def test_all_providers_fail_before_capacity_wait_is_returned(tmp_path):
         gateway.complete(GroundedAnswer, "JSON", "question")
 
     assert caught.value.retry_after == 60
-    assert calls == ["api.numes.ai", "api.groq.com", "openrouter.ai"]
+    assert calls == [
+        "api.numes.ai", "api.numes.ai", "api.groq.com", "api.groq.com",
+        "openrouter.ai", "openrouter.ai",
+    ]
 
 
 def test_existing_provider_cooldown_is_clamped_to_one_minute(tmp_path):

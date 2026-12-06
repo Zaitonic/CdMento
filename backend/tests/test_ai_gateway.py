@@ -73,14 +73,14 @@ def test_quota_fallback_keeps_context_and_persists_cooldown(tmp_path):
         "Previous conversation: variable x. QUESTION: explain x",
     )
     assert value["_ai"]["provider"] == "openrouter"
-    assert len(calls) == 2
+    assert len(calls) == 3
     assert all(b"Previous conversation: variable x" in r.content for r in calls)
     assert all(b"secret" not in r.url.query for r in calls)
     another = Gateway(
         settings, Repository(tmp_path), transport=httpx.MockTransport(handler)
     )
     another.complete(GroundedAnswer, "Study JSON", "Question")
-    assert len(calls) == 3 and calls[-1].url.host == "openrouter.ai"
+    assert len(calls) == 4 and calls[-1].url.host == "openrouter.ai"
     assert "secret" not in json.dumps(gateway.status())
 
 
@@ -108,7 +108,7 @@ def test_invalid_citations_trigger_next_provider(tmp_path):
         "What does a variable do?",
         [{"role": "user", "text": "I am studying x"}],
     )
-    assert value["_ai"]["provider"] == "openrouter"
+    assert value["_ai"]["provider"] == "groq"
     assert len(calls) == 2
     assert all(
         b"Earlier we discussed x" in r.content and b"I am studying x" in r.content
@@ -580,7 +580,7 @@ def test_checkpoint_resumes_only_unfinished_reviewer_parts(tmp_path):
         service.run_job("local-workspace", job["id"])
         finished = client.get(f"/api/v1/jobs/{job['id']}").json()
         assert finished["status"] == "completed"
-        assert len(calls) == 4
+        assert len(calls) == 6
         assert "checkpoint" not in finished
 
 
@@ -754,7 +754,7 @@ def test_cloudflare_is_not_used_without_owner_permission(tmp_path):
     gateway.permission_check = lambda name: name == "groq"
     with pytest.raises(AIUnavailable):
         gateway.complete(GroundedAnswer, "JSON", "private material")
-    assert seen == ["api.groq.com"]
+    assert seen == ["api.groq.com", "api.groq.com"]
 
 
 def test_unconfirmed_cloudflare_does_not_disable_existing_groq(tmp_path):
