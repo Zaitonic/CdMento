@@ -56,6 +56,7 @@ export default function SourcesPage({
   const [tab, setTab] = useState("document");
   const [preview, setPreview] = useState<Preview | null>(null);
   const [url, setUrl] = useState("");
+  const [pdfData, setPdfData] = useState<Uint8Array | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -83,6 +84,7 @@ export default function SourcesPage({
     let objectUrl = "";
     const fileController = new AbortController();
     setUrl("");
+    setPdfData(null);
     setPreview(null);
     setError("");
     setLoading(!!source);
@@ -99,10 +101,13 @@ export default function SourcesPage({
         });
       if (source.type === "pdf")
         sourceFile(source.id, fileController.signal)
-          .then((blob) => {
+          .then(async (blob) => {
+            if (!active) return;
+            const data = new Uint8Array(await blob.arrayBuffer());
             if (!active) return;
             objectUrl = URL.createObjectURL(blob);
             setUrl(objectUrl);
+            setPdfData(data);
           })
           .catch((e) => {
             if (active) setError(e.message);
@@ -448,7 +453,7 @@ export default function SourcesPage({
                         {preview.page_count -
                           (preview.unreadable_pages?.length || 0)} of{" "}
                         {preview.page_count} pages.
-                        {preview.ocr_pages?.length && (
+                        {preview.ocr_pages && preview.ocr_pages.length > 0 && (
                           <>
                             {" "}
                             {preview.ocr_pages.length} pages read with local OCR.
@@ -493,7 +498,9 @@ export default function SourcesPage({
                   </button>
                 </div>
               )}
-              {preview?.unreadable_pages?.length &&
+              {preview &&
+                preview.unreadable_pages &&
+                preview.unreadable_pages.length > 0 &&
                 source.status !== "failed" &&
                 source.status !== "needs_ocr" && (
                   <div className="extraction-state" role="alert">
@@ -550,7 +557,7 @@ export default function SourcesPage({
                   <Loader2 className="spin" />
                   <p>Opening your material…</p>
                 </div>
-              ) : tab === "document" && source.type === "pdf" && url ? (
+              ) : tab === "document" && source.type === "pdf" && pdfData ? (
                 <Suspense
                   fallback={
                     <div className="studio-empty">
@@ -560,7 +567,7 @@ export default function SourcesPage({
                   }
                 >
                   <PdfReader
-                    url={url}
+                    data={pdfData}
                     name={source.name}
                     initialPage={pdfPage}
                   />

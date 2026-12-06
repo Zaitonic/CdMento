@@ -18,11 +18,11 @@ import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 GlobalWorkerOptions.workerSrc = workerUrl;
 
 export default function PdfReader({
-  url,
+  data,
   name,
   initialPage = 1,
 }: {
-  url: string;
+  data: Uint8Array;
   name: string;
   initialPage?: number;
 }) {
@@ -45,7 +45,7 @@ export default function PdfReader({
     setError("");
     setBusy(true);
     // Render document content only; do not execute document scripting or XFA forms.
-    const task = getDocument({ url, enableXfa: false });
+    const task = getDocument({ data: new Uint8Array(data), enableXfa: false });
     task.promise
       .then((doc) => {
         if (active) setPdf(doc);
@@ -60,7 +60,7 @@ export default function PdfReader({
       active = false;
       void task.destroy();
     };
-  }, [url]);
+  }, [data]);
   useEffect(() => {
     const element = scroll.current;
     if (!element) return;

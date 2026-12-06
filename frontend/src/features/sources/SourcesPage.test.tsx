@@ -49,6 +49,42 @@ it("keeps reviewer generation disabled while exposing upload and paste", () => {
     expect.anything(),
   );
 });
+it("does not render zero counts in the extracted source status", async () => {
+  useStore.setState({
+    sources: [
+      {
+        id: "source-test",
+        notebook: "notebook-test",
+        name: "Chapter.txt",
+        text: "Readable material",
+        type: "txt",
+        date: "2026-12-06",
+        status: "ready",
+      },
+    ],
+  });
+  vi.mocked(api).mockImplementation(async (path) =>
+    path === "/sources/source-test/preview"
+      ? {
+          text: "Readable material",
+          chunks: [],
+          page_count: 3,
+          ocr_pages: [],
+          unreadable_pages: [],
+          status: "ready",
+        }
+      : path === "/ai/status"
+        ? { configured: false, free_only: true, providers: [] }
+        : [],
+  );
+
+  render(<MemoryRouter><SourcesPage /></MemoryRouter>);
+
+  const status = await screen.findByText(/Text available on/);
+  expect(status.textContent).toContain("Text available on 3 of 3 pages.");
+  expect(status.textContent).not.toContain(".0 Check");
+  expect(screen.queryByText(/^0$/)).toBeNull();
+});
 it("saves pasted material through the existing document ingestion pipeline", async () => {
   vi.mocked(api).mockImplementation(async (path) =>
     path.endsWith("/complete")
