@@ -29,6 +29,8 @@ class Settings(BaseSettings):
     numes_discover_free_models: bool = True
     numes_models_cache_seconds: int = Field(default=300, ge=10, le=3600)
     numes_reasoning_effort: str = "none"
+    numes_max_attempts: int = Field(default=6, ge=1, le=20)
+    numes_retry_budget_seconds: int = Field(default=26, ge=5, le=45)
     ai_enabled: bool = True
     ai_free_tier_confirmed: bool = False
     groq_api_key: str = ""
@@ -57,9 +59,9 @@ class Settings(BaseSettings):
     ai_provider_order: str = ""
     ai_max_failover_attempts: int = Field(default=10, ge=1, le=100)
     ai_request_timeout_seconds: int = Field(default=60, ge=5, le=60)
-    ai_attempt_timeout_seconds: int = Field(default=24, ge=5, le=45)
-    ai_first_token_timeout_seconds: int = Field(default=12, ge=3, le=45)
-    ai_stream_idle_timeout_seconds: int = Field(default=12, ge=3, le=45)
+    ai_attempt_timeout_seconds: int = Field(default=30, ge=5, le=45)
+    ai_first_token_timeout_seconds: int = Field(default=14, ge=3, le=45)
+    ai_stream_idle_timeout_seconds: int = Field(default=20, ge=3, le=45)
     semantic_scholar_api_key: str = ""
     serpapi_api_key: str = ""
     serper_api_key: str = ""

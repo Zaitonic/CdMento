@@ -1117,21 +1117,33 @@ class Gateway:
             code, err_type, _ = _extract_error_envelope(body)
             return code, err_type
 
-        def classify_http_failure(resp):
+        def classify_http_failure(resp, target_provider=None):
             if resp is None:
-                return None, "network", 60, False
+                cooldown = 3 if (target_provider and target_provider.name == "numes") else 60
+                return None, "network", cooldown, False
             if resp.status_code in (401, 402, 403):
                 failure = "quota" if resp.status_code == 402 else "authentication"
                 return resp.status_code, failure, 300, True
             if resp.status_code in (408, 429, 500, 502, 503, 504):
-                cooldown = min(60, self.retry_seconds(resp))
+                explicit_retry = "retry-after" in resp.headers
+                if target_provider and target_provider.name == "numes" and not explicit_retry:
+                    cooldown = 3
+                else:
+                    cooldown = min(60, self.retry_seconds(resp))
                 failure = "quota" if resp.status_code == 429 else "upstream"
                 return resp.status_code, failure, cooldown, False
             return resp.status_code, "upstream", 300, False
 
-        def send(target_provider, request_prompt, category, has_more_candidates=False):
+        def send(
+            target_provider,
+            request_prompt,
+            category,
+            has_more_candidates=False,
+            max_attempts_override=None,
+            max_tokens_override=None,
+        ):
             """Smart bounded retry loop: quick retries on fast blips, instant failover on stalls or key errors."""
-            max_attempts = 2
+            max_attempts = max_attempts_override if max_attempts_override is not None else 2
             downgraded_rf = False
             for attempt in range(1, max_attempts + 1):
                 remaining = remaining_seconds()
@@ -1177,7 +1189,7 @@ class Gateway:
                         instructions,
                         request_prompt,
                         schema,
-                        max_tokens,
+                        max_tokens_override or max_tokens,
                         timeout_seconds=timeout_arg,
                     )
                 except httpx.TimeoutException:
@@ -1281,6 +1293,8 @@ class Gateway:
                     raise AIRefused(
                         "The provider declined this request. Try a different study question."
                     )
+                if choice.get("finish_reason") == "length":
+                    raise ValueError("Output truncated at token limit")
                 if choice.get("finish_reason") != "stop":
                     raise ValueError("Incomplete answer")
                 raw = choice["message"]["content"]
@@ -1299,17 +1313,20 @@ class Gateway:
             except (ValueError, ValidationError, KeyError, IndexError, TypeError) as error:
                 return None, stage, error
 
-        def run_candidate(target_provider, has_more_candidates):
+        def run_candidate(target_provider, has_more_candidates, max_attempts_override=None):
             """Execute send + single structured-output repair for one provider/model candidate."""
             nonlocal invalid_output
+            current_max_tokens = max_tokens or self.settings.ai_max_output_tokens
             response = send(
                 target_provider,
                 prompt,
                 "network",
                 has_more_candidates=has_more_candidates,
+                max_attempts_override=max_attempts_override,
+                max_tokens_override=current_max_tokens,
             )
             if response is None or response.status_code != 200:
-                status_code, reason, cooldown_s, abort_group = classify_http_failure(response)
+                status_code, reason, cooldown_s, abort_group = classify_http_failure(response, target_provider)
                 if response is not None:
                     log.warning(
                         "AI provider %s (%s) returned HTTP %s; trying next candidate",
@@ -1338,6 +1355,31 @@ class Gateway:
                     )
                     return result, None
                 invalid_output = True
+                if (
+                    str(error) == "Output truncated at token limit"
+                    and repair_attempt == 0
+                    and current_max_tokens < 2400
+                    and remaining_seconds() > 4
+                ):
+                    bumped = min(2400, current_max_tokens + 1000)
+                    current_max_tokens = bumped
+                    log.info(
+                        "AI retry telemetry provider=%s model=%s attempt=2 category=parse token_budget_bump=%s",
+                        target_provider.name,
+                        target_provider.model,
+                        bumped,
+                    )
+                    response = send(
+                        target_provider,
+                        prompt,
+                        "parse",
+                        has_more_candidates=has_more_candidates,
+                        max_attempts_override=1,
+                        max_tokens_override=bumped,
+                    )
+                    if response is not None and response.status_code == 200:
+                        continue
+                    return None, classify_http_failure(response, target_provider)
                 if str(error) == "Empty model response" and repair_attempt == 0 and remaining_seconds() > 1:
                     log.info(
                         "AI retry telemetry provider=%s model=%s attempt=2 category=parse self_repair_succeeded=false empty_response_retry=true",
@@ -1349,10 +1391,12 @@ class Gateway:
                         prompt,
                         "parse",
                         has_more_candidates=has_more_candidates,
+                        max_attempts_override=1,
+                        max_tokens_override=current_max_tokens,
                     )
                     if response is not None and response.status_code == 200:
                         continue
-                    return None, classify_http_failure(response)
+                    return None, classify_http_failure(response, target_provider)
 
                 reason = (
                     "unsupported_source_reference"
@@ -1405,10 +1449,12 @@ class Gateway:
                         repair_prompt,
                         "parse",
                         has_more_candidates=has_more_candidates,
+                        max_attempts_override=1,
+                        max_tokens_override=current_max_tokens,
                     )
                     if response is not None and response.status_code == 200:
                         continue
-                    return None, classify_http_failure(response)
+                    return None, classify_http_failure(response, target_provider)
 
                 log.info(
                     "AI retry telemetry provider=%s model=%s attempt=2 category=%s self_repair_succeeded=false",
@@ -1459,14 +1505,21 @@ class Gateway:
                 continue
 
             static_models = [p.model, *self._configured_numes_fallback_models(p.model)]
+            discover_enabled = bool(getattr(self.settings, "numes_discover_free_models", True))
+            single_model_mode = len(static_models) == 1 and not discover_enabled
+            numes_max_cycles = 1 if single_model_mode else max(1, int(getattr(self.settings, "numes_max_attempts", 6)))
+            numes_budget = float(getattr(self.settings, "numes_retry_budget_seconds", 26))
+            known_models = list(static_models)
             queue = [m for m in static_models if not self._model_in_cooldown(p, m)] or list(static_models)
-            tried_models = set()
-            catalog_checked = not getattr(self.settings, "numes_discover_free_models", True)
-            last_status, last_reason, last_cooldown = None, "network", 60
+            tried_round1 = set()
+            catalog_checked = not discover_enabled
+            last_status, last_reason, last_cooldown = None, "network", 3
+            numes_tries = 0
+            key_aborted = False
 
-            while remaining_seconds() > 0.5:
-                while queue and queue[0] in tried_models:
-                    queue.pop(0)
+            # Cycle 1 walks primary -> fallback :free models -> /models discovery; additional rounds
+            # continuously retry Numes #1 across free models on shared-capacity glitches within budget.
+            while remaining_seconds() > 0.5 and numes_tries < numes_max_cycles:
                 if not queue:
                     if not catalog_checked and remaining_seconds() > 4.0:
                         catalog_checked = True
@@ -1474,19 +1527,49 @@ class Gateway:
                             p,
                             timeout_seconds=min(2.5, remaining_seconds() * 0.25),
                         )
+                        for m in discovered:
+                            if m not in known_models:
+                                known_models.append(m)
                         new_candidates = [
-                            m for m in discovered if m not in tried_models and not self._model_in_cooldown(p, m)
-                        ] or [m for m in discovered if m not in tried_models]
+                            m
+                            for m in discovered
+                            if m not in tried_round1 and not self._model_in_cooldown(p, m)
+                        ] or [m for m in discovered if m not in tried_round1]
                         queue.extend(new_candidates)
                     if not queue:
-                        break
+                        if single_model_mode or last_reason == "invalid_output":
+                            break
+                        # Preserve >=20s headroom for Cloudflare backup if Numes stays throttled after round 1.
+                        if has_other_providers and (
+                            (self.clock() - provider_started) >= numes_budget
+                            or remaining_seconds() <= 20.0
+                        ):
+                            break
+                        backoff = min(1.5, 0.45 * max(1, numes_tries - len(known_models) + 1) + random.uniform(0.05, 0.2))
+                        if backoff >= remaining_seconds() - (20.0 if has_other_providers else 1.0):
+                            break
+                        time.sleep(backoff)
+                        next_model = known_models[numes_tries % len(known_models)]
+                        queue.append(next_model)
+
                 candidate_model = queue.pop(0)
-                tried_models.add(candidate_model)
+                is_round1 = candidate_model not in tried_round1
+                if is_round1:
+                    tried_round1.add(candidate_model)
+                numes_tries += 1
                 target_provider = p if candidate_model == p.model else replace_provider(p, model=candidate_model)
-                has_more_models = bool(queue) or (not catalog_checked and remaining_seconds() > 4.0)
-                has_more_candidates = has_more_models or has_other_providers
+                has_more_in_numes = (
+                    (not single_model_mode and numes_tries < numes_max_cycles)
+                    or bool(queue)
+                    or (not catalog_checked and remaining_seconds() > 4.0)
+                )
+                has_more_candidates = has_more_in_numes or has_other_providers
                 model_started = self.clock()
-                result, failure = run_candidate(target_provider, has_more_candidates=has_more_candidates)
+                result, failure = run_candidate(
+                    target_provider,
+                    has_more_candidates=has_more_candidates,
+                    max_attempts_override=None if (single_model_mode or is_round1) else 1,
+                )
                 if result is not None:
                     self._clear_model_cooldown(p, candidate_model)
                     self.record_health(
@@ -1497,9 +1580,10 @@ class Gateway:
                     return result
                 last_status, last_reason, last_cooldown, abort_group = failure
                 if abort_group:
+                    key_aborted = True
                     break
                 if has_more_candidates and last_reason in {"network", "upstream", "quota", "invalid_output"}:
-                    self._cooldown_model(p, candidate_model, seconds=min(25, last_cooldown), reason=last_reason)
+                    self._cooldown_model(p, candidate_model, seconds=min(5, last_cooldown), reason=last_reason)
 
             self.record_health(
                 p,

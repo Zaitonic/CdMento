@@ -133,8 +133,8 @@ def test_numes_stream_uses_first_token_cutoff_while_allowing_active_streams_full
 
     assert result["_ai"]["provider"] == "numes"
     assert recorded["numes"][0] == 45
-    assert recorded["numes"][1]["first_token_timeout_seconds"] == 12
-    assert recorded["numes"][1]["idle_timeout_seconds"] == 12
+    assert recorded["numes"][1]["first_token_timeout_seconds"] == 14
+    assert recorded["numes"][1]["idle_timeout_seconds"] == 20
 
     sole_cfg = settings(tmp_path, numes_fallback_models="", numes_discover_free_models=False)
     sole_gateway = Gateway(sole_cfg, Repository(tmp_path))
@@ -914,3 +914,119 @@ def test_search_brief_normalizes_topic_alias_and_long_title():
     assert len(validated.title) <= 160
     assert validated.overview == "SHA-256 produces a 256-bit digest."
     assert validated.sections[0].heading == "Design"
+
+
+def test_numes_continuous_smart_retry_recovers_after_repeated_429_and_503(tmp_path, monkeypatch):
+    monkeypatch.setattr("backend.providers.gateway.time.sleep", lambda _: None)
+    seen = []
+
+    def handler(request):
+        if request.url.host == "api.cloudflare.com":
+            pytest.fail("Cloudflare backup should not run while Numes recovers inside continuous retry loop")
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "deepseek/deepseek-v4.1-flash:free"}, {"id": "amazon/ergo-1.0:free"}]})
+        payload = json.loads(request.content)
+        seen.append(payload["model"])
+        if len(seen) < 4:
+            return httpx.Response(
+                429 if len(seen) % 2 else 503,
+                json={"error": {"code": 429, "message": "busy", "metadata": {"error_type": "provider_overloaded"}}},
+            )
+        return stream_response(json.dumps(valid_answer()))
+
+    gateway = Gateway(
+        settings(
+            tmp_path,
+            cloudflare_api_token="cf-token",
+            cloudflare_account_id="a" * 32,
+            cloudflare_free_tier_confirmed=True,
+        ),
+        Repository(tmp_path),
+        httpx.MockTransport(handler),
+        clock=lambda: 5000.0,
+    )
+    result = gateway.complete(GroundedAnswer, "Return JSON", "Explain variables.")
+
+    assert result["_ai"]["provider"] == "numes"
+    assert len(seen) == 4
+
+
+def test_numes_short_cooldown_allows_immediate_subsequent_retry(tmp_path, monkeypatch):
+    monkeypatch.setattr("backend.providers.gateway.time.sleep", lambda _: None)
+    now = [6000.0]
+    mode = ["fail"]
+
+    def handler(request):
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": []})
+        if mode[0] == "fail":
+            return httpx.Response(
+                429,
+                json={"error": {"code": 429, "message": "busy", "metadata": {"error_type": "provider_overloaded"}}},
+            )
+        return stream_response(json.dumps(valid_answer()))
+
+    gateway = Gateway(
+        settings(tmp_path, numes_max_attempts=2),
+        Repository(tmp_path),
+        httpx.MockTransport(handler),
+        clock=lambda: now[0],
+    )
+    with pytest.raises(AIUnavailable) as caught:
+        gateway.complete(GroundedAnswer, "Return JSON", "First question")
+
+    assert caught.value.retry_after == 3
+    assert gateway.status()["state"] == "cooling_down"
+
+    now[0] += 3.5
+    mode[0] = "ok"
+    second = gateway.complete(GroundedAnswer, "Return JSON", "Hello who are you")
+    assert second["_ai"]["provider"] == "numes"
+
+
+def test_numes_truncation_finish_reason_length_bumps_max_tokens_and_succeeds(tmp_path):
+    token_limits = []
+
+    def handler(request):
+        payload = json.loads(request.content)
+        token_limits.append(payload["max_tokens"])
+        if len(token_limits) == 1:
+            return httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "length", "message": {"content": '{"answer":"partial'}}]},
+            )
+        return stream_response(json.dumps(valid_answer()))
+
+    gateway = Gateway(settings(tmp_path), Repository(tmp_path), httpx.MockTransport(handler))
+    result = gateway.complete(GroundedAnswer, "Return JSON", "Detailed guide", max_tokens=1200)
+
+    assert result["_ai"]["provider"] == "numes"
+    assert token_limits == [1200, 2200]
+
+
+def test_chat_allows_greeting_and_cdmento_identity_without_weakening_study_grounding(tmp_path):
+    def handler(request):
+        payload = json.loads(request.content)
+        prompt = payload["messages"][1]["content"]
+        if "Hello who are you" in prompt:
+            content = json.dumps({
+                "answer": "I am CdMento, your AI study tutor built into the CdMento workspace.",
+                "source_ids": [],
+                "citations": [],
+            })
+        else:
+            content = json.dumps({
+                "answer": "Uncited claim outside sources.",
+                "source_ids": [],
+                "citations": [],
+            })
+        return stream_response(content)
+
+    ai = AIService(settings(tmp_path), Repository(tmp_path), httpx.MockTransport(handler))
+    sources = [{"id": "s1", "name": "Doc", "text": "Variables store values in memory."}]
+
+    greeting = ai.answer({}, sources, "Hello who are you", [])
+    assert "CdMento" in greeting["answer"]
+
+    with pytest.raises(AIUnavailable):
+        ai.answer({}, sources, "Explain variables cleanly", [])

@@ -68,6 +68,9 @@ CHAT_INSTRUCTION = (
     "If the answer is absent from the selected sources, set answer to exactly "
     f'"{INSUFFICIENT_EVIDENCE_ANSWER}" and return empty citations and source_ids. '
     "Otherwise, even a one-sentence follow-up needs at least one source citation. "
+    "Exception: if the student only greets you or asks who CdMento is or what CdMento "
+    "offers (without asking about document facts), introduce CdMento and its study tools "
+    "briefly using empty citations and source_ids. "
     "Previous assistant replies are not evidence; cite the current source text. "
     "A follow-up should answer the new question without repeating the whole previous reply."
     " If asked for one sentence or just the answer, return exactly one short sentence; "
@@ -423,15 +426,25 @@ class AIService:
         )
         summary = notebook.get("conversation_summary", "")[-2500:]
         allowed = {u["source_id"] for u in units}
+        clean_q = re.sub(r"[^\w\s]", "", question.lower()).strip()
+        is_identity_question = bool(
+            re.fullmatch(
+                r"(hi|hello|hey|good (morning|afternoon|evening)|"
+                r"((hi|hello|hey)\s+)?(who|what) (are|is) (you|cdmento)(\s+and\s+what\s+(can|do)\s+you\s+(do|offer))?|"
+                r"((hi|hello|hey)\s+)?what (can|do) (you|cdmento) (do|offer)(\s+for\s+(me|students|us))?)",
+                clean_q,
+            )
+        )
 
         def validate(result):
-            if (
-                not result["source_ids"]
-                and normalized(result["answer"]) != INSUFFICIENT_EVIDENCE_ANSWER
-            ):
-                raise ValueError(
-                    "Answers need source quotes or the explicit missing-evidence response."
-                )
+            if not result["source_ids"]:
+                ans = normalized(result["answer"])
+                if is_identity_question and not result["citations"] and "cdmento" in ans.casefold() and len(ans) >= 10:
+                    return
+                if ans != INSUFFICIENT_EVIDENCE_ANSWER:
+                    raise ValueError(
+                        "Answers need source quotes or the explicit missing-evidence response."
+                    )
             if not set(result["source_ids"]).issubset(allowed):
                 raise ValueError("Invalid source reference")
             if result["source_ids"] and not result["citations"]:
@@ -553,7 +566,7 @@ class AIService:
                     "important distinctions or comparisons when the text supports them. "
                     "Describe stated limitations and uncertainties; do not add generic filler. "
                     f"Topic focus: {request.get('topic') or 'all selected material'}. "
-                    "Keep the overview under 100 words and use at most three concise sections and two practice questions per part. "
+                    "Keep the overview under 100 words, use at most three concise sections (under 110 words each) and two short practice questions per part so the entire JSON fits within the output token limit. "
                     "Do not output citations, quotes, filenames, page numbers, or section references. "
                     "Use specific headings, bold key terms with markdown, and explain "
                     "why a process or distinction matters using only the supplied facts. "
