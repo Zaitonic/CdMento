@@ -32,6 +32,75 @@ export type Note = {
   revision?: number;
 };
 type Data = { notebooks: Notebook[]; sources: Source[]; notes: Note[] };
+const records = (value: unknown): Record<string, any>[] =>
+  Array.isArray(value)
+    ? value.filter(
+        (item): item is Record<string, any> =>
+          !!item && typeof item === "object" && !Array.isArray(item),
+      )
+    : [];
+
+export function normalizeWorkspaceData(value: unknown): Data {
+  const data =
+    value && typeof value === "object"
+      ? (value as Record<string, unknown>)
+      : {};
+  return {
+    notebooks: records(data.notebooks)
+      .filter((item) => typeof item.id === "string" && item.id.trim())
+      .map((item) => ({
+        ...item,
+        id: item.id,
+        name: typeof item.name === "string" ? item.name : "Untitled notebook",
+        color: typeof item.color === "string" ? item.color : "lavender",
+        ...(Number.isFinite(item.revision) ? { revision: item.revision } : {}),
+      })),
+    sources: records(data.sources)
+      .filter((item) => typeof item.id === "string" && item.id.trim())
+      .map((item) => ({
+        ...item,
+        id: item.id,
+        notebook: typeof item.notebook === "string" ? item.notebook : "",
+        name: typeof item.name === "string" ? item.name : "Untitled source",
+        text: typeof item.text === "string" ? item.text : "",
+        type: typeof item.type === "string" ? item.type : "txt",
+        date:
+          typeof item.date === "string" &&
+          Number.isFinite(Date.parse(item.date))
+            ? item.date
+            : "",
+        ...(typeof item.status === "string" ? { status: item.status } : {}),
+        ...(Number.isFinite(item.processing_page)
+          ? { processing_page: item.processing_page }
+          : {}),
+        ...(Number.isFinite(item.page_count)
+          ? { page_count: item.page_count }
+          : {}),
+        ...(Array.isArray(item.ocr_pages)
+          ? { ocr_pages: item.ocr_pages.filter(Number.isInteger) }
+          : {}),
+        ...(typeof item.error === "string" ? { error: item.error } : {}),
+        ...(Number.isFinite(item.revision) ? { revision: item.revision } : {}),
+      })),
+    notes: records(data.notes)
+      .filter((item) => typeof item.id === "string" && item.id.trim())
+      .map((item) => ({
+        ...item,
+        id: item.id,
+        notebook: typeof item.notebook === "string" ? item.notebook : "",
+        title: typeof item.title === "string" ? item.title : "Untitled note",
+        content: typeof item.content === "string" ? item.content : "",
+        document:
+          item.document &&
+          typeof item.document === "object" &&
+          !Array.isArray(item.document)
+            ? item.document
+            : null,
+        ...(Number.isFinite(item.revision) ? { revision: item.revision } : {}),
+      })),
+  };
+}
+
 type State = Data & {
   active: string;
   dark: boolean;
@@ -55,24 +124,37 @@ let running: Promise<void> | null = null;
 let timer: ReturnType<typeof setTimeout>;
 let generation = 0;
 const ACTIVE_NOTEBOOK_PREFIX = "cdmento-active-notebook:";
+function storedValue(key: string) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+function storeValue(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // The workspace remains usable for this session without browser storage.
+  }
+}
+function removeStoredValue(key: string) {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // The workspace remains usable for this session without browser storage.
+  }
+}
 export function activeNotebookKey(owner: string) {
   return ACTIVE_NOTEBOOK_PREFIX + encodeURIComponent(owner);
 }
 export function readActiveNotebook(owner: string) {
-  try {
-    return localStorage.getItem(activeNotebookKey(owner)) || "";
-  } catch {
-    return "";
-  }
+  return storedValue(activeNotebookKey(owner)) || "";
 }
 function rememberActiveNotebook(owner: string, id: string) {
   if (!owner) return;
-  try {
-    if (id) localStorage.setItem(activeNotebookKey(owner), id);
-    else localStorage.removeItem(activeNotebookKey(owner));
-  } catch {
-    // The selection still works for this session when storage is unavailable.
-  }
+  if (id) storeValue(activeNotebookKey(owner), id);
+  else removeStoredValue(activeNotebookKey(owner));
 }
 export function resolveActiveNotebook(
   notebooks: Notebook[],
@@ -81,6 +163,14 @@ export function resolveActiveNotebook(
   return notebooks.some((notebook) => notebook.id === saved)
     ? saved
     : notebooks[0]?.id || "";
+}
+function safeStoredJson(value: string | null): unknown {
+  if (!value) return null;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
 }
 type Cache = Pick<
   State,
@@ -204,9 +294,9 @@ export const useStore = create(
         clearTimeout(timer);
         const state = get();
         const previousOwner =
-          state.owner || localStorage.getItem("cdmento-server-identity");
+          state.owner || storedValue("cdmento-server-identity");
         if (previousOwner && state.sync !== "Saved" && state.notes.length)
-          localStorage.setItem(
+          storeValue(
             "cdmento-unsaved-" + previousOwner,
             json({
               notebooks: state.notebooks,
@@ -217,9 +307,9 @@ export const useStore = create(
         if (
           !previousOwner &&
           state.notebooks.length &&
-          !localStorage.getItem("cdmento-legacy-backup")
+          !storedValue("cdmento-legacy-backup")
         )
-          localStorage.setItem(
+          storeValue(
             "cdmento-legacy-backup",
             json({
               notebooks: state.notebooks,
@@ -262,8 +352,8 @@ export const useStore = create(
             })),
           ],
         });
-        const owner = localStorage.getItem("cdmento-server-identity");
-        if (owner) localStorage.removeItem("cdmento-unsaved-" + owner);
+        const owner = storedValue("cdmento-server-identity");
+        if (owner) removeStoredValue("cdmento-unsaved-" + owner);
         set({ recovery: null });
       },
       selectedSources: null,
@@ -299,20 +389,15 @@ export const useStore = create(
           sources: get().sources,
           notes: get().notes,
         };
-        const previousIdentity = localStorage.getItem(
-          "cdmento-server-identity",
-        );
+        const previousIdentity = storedValue("cdmento-server-identity");
         if (previousIdentity && local.notes.length && get().sync !== "Saved")
-          localStorage.setItem(
-            "cdmento-unsaved-" + previousIdentity,
-            json(local),
-          );
+          storeValue("cdmento-unsaved-" + previousIdentity, json(local));
         if (
           local.notebooks.length &&
           !previousIdentity &&
-          !localStorage.getItem("cdmento-legacy-backup")
+          !storedValue("cdmento-legacy-backup")
         )
-          localStorage.setItem("cdmento-legacy-backup", json(local));
+          storeValue("cdmento-legacy-backup", json(local));
         set({
           ready: false,
           owner: "",
@@ -325,32 +410,35 @@ export const useStore = create(
         try {
           const me = await api("/me");
           if (epoch !== generation) return;
-          const data = await api<Data>("/workspace");
+          const data = await api<unknown>("/workspace");
           if (epoch !== generation) return;
-          confirmed = structuredClone(data);
-          localStorage.setItem("cdmento-server-identity", me.id);
-          const backup = localStorage.getItem("cdmento-legacy-backup");
+          const workspace = normalizeWorkspaceData(data);
+          confirmed = structuredClone(workspace);
+          storeValue("cdmento-server-identity", me.id);
+          const backup = storedValue("cdmento-legacy-backup");
+          const backupValue = safeStoredJson(backup);
           const recoveryKey = "cdmento-unsaved-" + me.id;
-          let recovery = JSON.parse(
-            localStorage.getItem(recoveryKey) || "null",
-          ) as Data | null;
+          const recoveryValue = safeStoredJson(storedValue(recoveryKey));
+          let recovery = recoveryValue
+            ? normalizeWorkspaceData(recoveryValue)
+            : null;
           if (recovery) {
             recovery.notes = recovery.notes.filter((note) => {
-              const saved = data.notes.find((n) => n.id === note.id);
+              const saved = workspace.notes.find((n) => n.id === note.id);
               return !saved || !equal("notes", note, saved);
             });
             if (!recovery.notes.length) {
               recovery = null;
-              localStorage.removeItem(recoveryKey);
+              removeStoredValue(recoveryKey);
             }
           }
           const active = resolveActiveNotebook(
-            data.notebooks,
+            workspace.notebooks,
             readActiveNotebook(me.id),
           );
           rememberActiveNotebook(me.id, active);
           set({
-            ...data,
+            ...workspace,
             active,
             ready: true,
             owner: me.id,
@@ -358,8 +446,10 @@ export const useStore = create(
             selectedSources: null,
             recovery,
             pendingImport:
-              backup && localStorage.getItem("cdmento-imported-by") !== me.id
-                ? JSON.parse(backup)
+              backup &&
+              backupValue &&
+              storedValue("cdmento-imported-by") !== me.id
+                ? normalizeWorkspaceData(backupValue)
                 : null,
           });
         } catch (error: any) {
@@ -370,7 +460,7 @@ export const useStore = create(
       refresh: async () => {
         const epoch = generation;
         await saveChanges();
-        const data = await api<Data>("/workspace");
+        const data = normalizeWorkspaceData(await api<unknown>("/workspace"));
         if (epoch !== generation) return;
         confirmed = structuredClone(data);
         const active = resolveActiveNotebook(data.notebooks, get().active);
@@ -382,9 +472,9 @@ export const useStore = create(
         if (!backup) return;
         await saveChanges();
         await api("/workspace/import", { method: "POST", body: json(backup) });
-        localStorage.setItem(
+        storeValue(
           "cdmento-imported-by",
-          localStorage.getItem("cdmento-server-identity") || "",
+          storedValue("cdmento-server-identity") || "",
         );
         set({ pendingImport: null });
         await get().refresh();
@@ -410,11 +500,26 @@ export const useStore = create(
         sync: state.sync,
       }),
       migrate: (value: any) => ({
-        ...value,
+        ...normalizeWorkspaceData(value),
+        active: typeof value?.active === "string" ? value.active : "",
+        dark: typeof value?.dark === "boolean" ? value.dark : false,
         ready: false,
         sync: "Connecting…",
         pendingImport: null,
       }),
+      merge: (persisted, current) => {
+        const value =
+          persisted && typeof persisted === "object"
+            ? (persisted as Record<string, unknown>)
+            : {};
+        return {
+          ...current,
+          ...normalizeWorkspaceData(value),
+          active: typeof value.active === "string" ? value.active : "",
+          dark: typeof value.dark === "boolean" ? value.dark : false,
+          sync: typeof value.sync === "string" ? value.sync : "Connecting…",
+        };
+      },
     },
   ),
 );

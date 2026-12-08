@@ -64,3 +64,52 @@ it("keeps selections separate for each account in the same browser", async () =>
   await useStore.getState().initialize();
   expect(useStore.getState().active).toBe("c");
 });
+
+it("normalizes partial or malformed workspace records returned by the API", async () => {
+  apiMock.mockImplementation(async (path: string) =>
+    path === "/me"
+      ? { id: "alice" }
+      : {
+          notebooks: [null, { id: "book" }],
+          sources: null,
+          notes: [
+            null,
+            {
+              id: "note",
+              notebook: "book",
+              title: null,
+              content: null,
+              document: { type: "doc", content: [null] },
+            },
+          ],
+        },
+  );
+
+  await useStore.getState().initialize();
+
+  const state = useStore.getState();
+  expect(state.ready).toBe(true);
+  expect(state.notebooks).toEqual([
+    { id: "book", name: "Untitled notebook", color: "lavender" },
+  ]);
+  expect(state.sources).toEqual([]);
+  expect(state.notes).toEqual([
+    {
+      id: "note",
+      notebook: "book",
+      title: "Untitled note",
+      content: "",
+      document: { type: "doc", content: [null] },
+    },
+  ]);
+});
+
+it("ignores a corrupted unsaved-workspace cache without blocking hydration", async () => {
+  localStorage.setItem("cdmento-unsaved-alice", "{broken json");
+  workspace("alice");
+
+  await useStore.getState().initialize();
+
+  expect(useStore.getState().ready).toBe(true);
+  expect(useStore.getState().recovery).toBeNull();
+});

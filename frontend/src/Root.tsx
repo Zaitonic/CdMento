@@ -1,12 +1,4 @@
-import {
-  Component,
-  lazy,
-  Suspense,
-  useEffect,
-  useState,
-  type ErrorInfo,
-  type ReactNode,
-} from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { MotionConfig } from "motion/react";
 import { Toaster } from "sonner";
@@ -23,50 +15,15 @@ import { api } from "./lib/api";
 import { safeNext } from "./lib/paths";
 import { PublicThemeProvider } from "./public/PublicTheme";
 import { PWAInstallProvider } from "./public/PWAInstall";
+import {
+  reloadWorkspace,
+  WorkspaceErrorBoundary,
+} from "./ui/WorkspaceErrorBoundary";
 import "./style.css";
 import "./public/public.css";
 import "./public/public-theme.css";
 import "./public/light-typography.css";
 const Workspace = lazy(() => import("./App"));
-
-type WorkspaceBoundaryState = { error: Error | null };
-
-class WorkspaceErrorBoundary extends Component<
-  { children: ReactNode },
-  WorkspaceBoundaryState
-> {
-  state: WorkspaceBoundaryState = { error: null };
-
-  static getDerivedStateFromError(error: Error): WorkspaceBoundaryState {
-    return { error };
-  }
-
-  componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error("Workspace failed to render", error, info.componentStack);
-  }
-
-  render() {
-    if (this.state.error) {
-      return (
-        <div className="public-site public-loading" role="alert">
-          <PublicBrand />
-          <h1>We couldn’t open this workspace.</h1>
-          <p>
-            The page loaded, but one workspace component failed. Reload to
-            recover the latest version.
-          </p>
-          <button
-            className="pub-button"
-            onClick={() => window.location.reload()}
-          >
-            Reload workspace
-          </button>
-        </div>
-      );
-    }
-    return this.props.children;
-  }
-}
 
 function ProtectedWorkspace() {
   const { user, demo, provider, loading } = useSession();
@@ -84,9 +41,15 @@ function ProtectedWorkspace() {
       .then((health) => {
         if (active)
           setConnection(
-            (health.auth_mode === "firebase" && provider === "firebase" && user) ||
-              (health.auth_mode === "google" && provider === "google" && user) ||
-              (health.auth_mode === "google" && provider === "password" && user) ||
+            (health.auth_mode === "firebase" &&
+              provider === "firebase" &&
+              user) ||
+              (health.auth_mode === "google" &&
+                provider === "google" &&
+                user) ||
+              (health.auth_mode === "google" &&
+                provider === "password" &&
+                user) ||
               (health.auth_mode === "local" && demo)
               ? "ready"
               : "Account services are not connected yet. Please try again later.",
@@ -134,7 +97,23 @@ function ProtectedWorkspace() {
       </div>
     );
   return (
-    <WorkspaceErrorBoundary>
+    <WorkspaceErrorBoundary
+      key={location.pathname}
+      onRetry={reloadWorkspace}
+      fallback={(retry) => (
+        <div className="public-site public-loading" role="alert">
+          <PublicBrand />
+          <h1>We couldn’t open this workspace.</h1>
+          <p>
+            The page loaded, but one workspace component failed. Reload to
+            recover the latest version.
+          </p>
+          <button className="pub-button" onClick={retry}>
+            Reload workspace
+          </button>
+        </div>
+      )}
+    >
       <Suspense
         fallback={
           <div className="public-site public-loading" role="status">
@@ -152,22 +131,22 @@ export default function Root() {
     <MotionConfig reducedMotion="user">
       <PublicThemeProvider>
         <PWAInstallProvider>
-        <SessionProvider>
-          <Routes>
-            <Route path="/" element={<Landing />} />
-            <Route path="/get-app" element={<GetAppPage />} />
-            <Route path="/login" element={<AuthPage mode="login" />} />
-            <Route path="/signup" element={<AuthPage mode="signup" />} />
-            <Route
-              path="/forgot-password"
-              element={<AuthPage mode="reset" />}
-            />
-            <Route path="/verify-email" element={<VerifyPage />} />
-            <Route path="/auth/action" element={<ActionPage />} />
-            <Route path="*" element={<ProtectedWorkspace />} />
-          </Routes>
-          <Toaster richColors position="top-right" offset="88px" />
-        </SessionProvider>
+          <SessionProvider>
+            <Routes>
+              <Route path="/" element={<Landing />} />
+              <Route path="/get-app" element={<GetAppPage />} />
+              <Route path="/login" element={<AuthPage mode="login" />} />
+              <Route path="/signup" element={<AuthPage mode="signup" />} />
+              <Route
+                path="/forgot-password"
+                element={<AuthPage mode="reset" />}
+              />
+              <Route path="/verify-email" element={<VerifyPage />} />
+              <Route path="/auth/action" element={<ActionPage />} />
+              <Route path="*" element={<ProtectedWorkspace />} />
+            </Routes>
+            <Toaster richColors position="top-right" offset="88px" />
+          </SessionProvider>
         </PWAInstallProvider>
       </PublicThemeProvider>
     </MotionConfig>

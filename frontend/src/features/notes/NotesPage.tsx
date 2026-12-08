@@ -3,13 +3,15 @@ import { useEffect, useRef, useState } from "react";
 import { Plus, NotebookPen, Trash2, Check, BookOpen } from "lucide-react";
 import { useEditor, EditorContent } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
-import { useStore } from "../../lib/store";
+import { normalizeWorkspaceData, useStore } from "../../lib/store";
+import { WorkspaceErrorBoundary } from "../../ui/WorkspaceErrorBoundary";
 
 type OutlineHeading = { level: number; text: string };
 
 function hasDocumentText(value: any): boolean {
-  if (!value || typeof value !== "object") return false;
-  if (value.type === "text") return Boolean(value.text?.trim());
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  if (value.type === "text")
+    return typeof value.text === "string" && Boolean(value.text.trim());
   return Array.isArray(value.content) && value.content.some(hasDocumentText);
 }
 
@@ -29,27 +31,33 @@ function isTipTapDocument(value: any): boolean {
     "text",
   ]);
   const walk = (node: any): boolean => {
-    if (!node || typeof node !== "object" || !valid.has(node.type)) return false;
+    if (!node || typeof node !== "object" || !valid.has(node.type))
+      return false;
     if (node.type === "text") return typeof node.text === "string";
     if (node.type === "heading") {
       const level = node.attrs?.level;
       if (![1, 2, 3].includes(level)) return false;
     }
-    return !node.content || (Array.isArray(node.content) && node.content.every(walk));
+    return (
+      !node.content || (Array.isArray(node.content) && node.content.every(walk))
+    );
   };
   return value.content.every(walk);
 }
 
-function editorContent(note: { document?: object | null; content: string } | undefined) {
+function editorContent(
+  note: { document?: object | null; content?: unknown } | undefined,
+) {
   const document = note?.document;
   if (isTipTapDocument(document) && hasDocumentText(document)) return document;
-  return note?.content?.trim() || "";
+  return typeof note?.content === "string" ? note.content.trim() : "";
 }
 
 function extractHeadings(json: any): OutlineHeading[] {
-  if (!json || json.type !== "doc") return [];
+  if (!json || typeof json !== "object" || json.type !== "doc") return [];
   const headings: OutlineHeading[] = [];
   function walk(node: any) {
+    if (!node || typeof node !== "object" || Array.isArray(node)) return;
     if (
       node.type === "heading" &&
       Number.isInteger(node.attrs?.level) &&
@@ -57,16 +65,36 @@ function extractHeadings(json: any): OutlineHeading[] {
       node.attrs.level <= 3
     ) {
       const text = node.content
-        ?.filter((child: any) => child.type === "text")
+        ?.filter(
+          (child: any) =>
+            child?.type === "text" && typeof child.text === "string",
+        )
         .map((child: any) => child.text)
         .join("")
         .trim();
       if (text) headings.push({ level: node.attrs.level, text });
     }
-    node.content?.forEach(walk);
+    if (Array.isArray(node.content)) node.content.forEach(walk);
   }
   walk(json);
   return headings;
+}
+
+function NoteOutline({ editor }: { editor: ReturnType<typeof useEditor> }) {
+  const headings = extractHeadings(editor?.getJSON());
+  return (
+    <aside className="note-outline">
+      <span className="eyebrow">ON THIS PAGE</span>
+      {headings.map((heading, index) => (
+        <div key={index} className={`outline-item h${heading.level}`}>
+          {heading.text}
+        </div>
+      ))}
+      {!headings.length && (
+        <p className="empty-outline">Add headings (H2) to build an outline.</p>
+      )}
+    </aside>
+  );
 }
 
 function PageTitle({ title, desc }: { title: string; desc: string }) {
@@ -88,12 +116,20 @@ function Empty({ text }: { text: string }) {
 }
 export default function Notes() {
   const s = useStore();
-  const notes = s.notes.filter((n) => n.notebook === s.active);
+  const allNotes = normalizeWorkspaceData({ notes: s.notes }).notes;
+  const notes = allNotes.filter((note) => note.notebook === s.active);
   const [params] = useSearchParams();
   const requestedNote = params.get("note");
   const [id, setId] = useState(requestedNote || notes[0]?.id || "");
-  const [mobileView, setMobileView] = useState<"list" | "editor">(requestedNote ? "editor" : "list");
-  useEffect(() => { if (requestedNote) { setId(requestedNote); setMobileView("editor"); } }, [requestedNote]);
+  const [mobileView, setMobileView] = useState<"list" | "editor">(
+    requestedNote ? "editor" : "list",
+  );
+  useEffect(() => {
+    if (requestedNote) {
+      setId(requestedNote);
+      setMobileView("editor");
+    }
+  }, [requestedNote]);
   // Do not temporarily fall back to the first note while a deep-linked note
   // is still loading. That fallback can mount an empty editor and autosave it
   // over the requested note before the workspace hydration finishes.
@@ -146,120 +182,142 @@ export default function Notes() {
       />
       <div className="notes-layout" data-mobile-view={mobileView}>
         <nav className="notes-mobile-tabs" aria-label="Notes sections">
-          <button className={mobileView === "list" ? "active" : ""} onClick={() => setMobileView("list")}>Notes</button>
-          {note && <button className={mobileView === "editor" ? "active" : ""} onClick={() => setMobileView("editor")}>Editor</button>}
-        </nav>
-        <div className="notes-list">
           <button
-            className="primary"
-            onClick={() => {
-              const newId = crypto.randomUUID();
-              s.set({
-                notes: [
-                  ...s.notes,
-                  {
-                    id: newId,
-                    notebook: s.active,
-                    title: "Untitled note",
-                    content: "",
-                  },
-                ],
-              });
-              setId(newId);
-              setMobileView("editor");
-            }}
+            className={mobileView === "list" ? "active" : ""}
+            onClick={() => setMobileView("list")}
           >
-            <Plus size={17} />
-            New note
+            Notes
           </button>
-          {notes.map((n) => (
+          {note && (
             <button
-              className={note?.id === n.id ? "active" : ""}
-              key={n.id}
-              onClick={() => { setId(n.id); setMobileView("editor"); }}
+              className={mobileView === "editor" ? "active" : ""}
+              onClick={() => setMobileView("editor")}
             >
-              <NotebookPen size={17} />
-              {n.title}
+              Editor
             </button>
-          ))}
-        </div>
-        {note ? (
-          <div className="note-editor">
-            <div className="note-header">
-              <input
-                id="note-title"
-                name="title"
-                aria-label="Note title"
-                value={note.title}
-                onChange={(e) =>
-                  s.set({
-                    notes: s.notes.map((n) =>
-                      n.id === note.id ? { ...n, title: e.target.value } : n,
-                    ),
-                  })
-                }
-              />
+          )}
+        </nav>
+        <WorkspaceErrorBoundary>
+          <div className="notes-list">
+            <button
+              className="primary"
+              onClick={() => {
+                const newId = crypto.randomUUID();
+                s.set({
+                  notes: [
+                    ...allNotes,
+                    {
+                      id: newId,
+                      notebook: s.active,
+                      title: "Untitled note",
+                      content: "",
+                    },
+                  ],
+                });
+                setId(newId);
+                setMobileView("editor");
+              }}
+            >
+              <Plus size={17} />
+              New note
+            </button>
+            {notes.map((n) => (
               <button
-                className="icon-button"
-                aria-label="Delete note"
-                onClick={() =>
-                  s.set({ notes: s.notes.filter((n) => n.id !== note.id) })
-                }
+                className={note?.id === n.id ? "active" : ""}
+                key={n.id}
+                onClick={() => {
+                  setId(n.id);
+                  setMobileView("editor");
+                }}
               >
-                <Trash2 size={16} />
+                <NotebookPen size={17} />
+                {n.title}
               </button>
-            </div>
-            <div className="editor-toolbar">
-              <button
-                onClick={() => editor?.chain().focus().toggleBold().run()}
-              >
-                <b>B</b>
-              </button>
-              <button
-                onClick={() => editor?.chain().focus().toggleItalic().run()}
-              >
-                <i>I</i>
-              </button>
-              <button
-                onClick={() =>
-                  editor?.chain().focus().toggleHeading({ level: 2 }).run()
-                }
-              >
-                H2
-              </button>
-              <button
-                onClick={() => editor?.chain().focus().toggleBulletList().run()}
-              >
-                List
-              </button>
-              <span>
-                <Check size={12} />
-                {s.sync}
-              </span>
-            </div>
-            <div className="writing-workspace">
-              <div className="writing-page">
-                <span className="eyebrow">NOTEBOOK / PERSONAL NOTES</span>
-                <EditorContent editor={editor} />
-                <div className="writing-footer">
-                  {editor?.getText().trim().split(/\s+/).filter(Boolean)
-                    .length || 0}{" "}
-                  words · Automatic saving enabled
-                </div>
-              </div>
-              <aside className="note-outline">
-                <span className="eyebrow">ON THIS PAGE</span>
-                {extractHeadings(editor?.getJSON()).map((h, i) => (
-                  <div key={i} className={`outline-item h${h.level}`}>
-                    {h.text}
-                  </div>
-                ))}
-                {!extractHeadings(editor?.getJSON()).length && (
-                  <p className="empty-outline">Add headings (H2) to build an outline.</p>
-                )}
-              </aside>
-            </div>
+            ))}
           </div>
+        </WorkspaceErrorBoundary>
+        {note ? (
+          <WorkspaceErrorBoundary
+            fallback={(retry) => (
+              <div className="note-editor" role="alert">
+                <p>This note editor is temporarily unavailable.</p>
+                <button type="button" onClick={retry}>
+                  Retry editor
+                </button>
+              </div>
+            )}
+          >
+            <div className="note-editor">
+              <div className="note-header">
+                <input
+                  id="note-title"
+                  name="title"
+                  aria-label="Note title"
+                  value={note.title}
+                  onChange={(e) =>
+                    s.set({
+                      notes: allNotes.map((n) =>
+                        n.id === note.id ? { ...n, title: e.target.value } : n,
+                      ),
+                    })
+                  }
+                />
+                <button
+                  className="icon-button"
+                  aria-label="Delete note"
+                  onClick={() =>
+                    s.set({ notes: allNotes.filter((n) => n.id !== note.id) })
+                  }
+                >
+                  <Trash2 size={16} />
+                </button>
+              </div>
+              <div className="editor-toolbar">
+                <button
+                  onClick={() => editor?.chain().focus().toggleBold().run()}
+                >
+                  <b>B</b>
+                </button>
+                <button
+                  onClick={() => editor?.chain().focus().toggleItalic().run()}
+                >
+                  <i>I</i>
+                </button>
+                <button
+                  onClick={() =>
+                    editor?.chain().focus().toggleHeading({ level: 2 }).run()
+                  }
+                >
+                  H2
+                </button>
+                <button
+                  onClick={() =>
+                    editor?.chain().focus().toggleBulletList().run()
+                  }
+                >
+                  List
+                </button>
+                <span>
+                  <Check size={12} />
+                  {s.sync}
+                </span>
+              </div>
+              <div className="writing-workspace">
+                <div className="writing-page">
+                  <span className="eyebrow">NOTEBOOK / PERSONAL NOTES</span>
+                  <EditorContent editor={editor} />
+                  <div className="writing-footer">
+                    {editor?.getText().trim().split(/\s+/).filter(Boolean)
+                      .length || 0}{" "}
+                    words · Automatic saving enabled
+                  </div>
+                </div>
+                <WorkspaceErrorBoundary>
+                  <NoteOutline editor={editor} />
+                </WorkspaceErrorBoundary>
+              </div>
+            </div>
+          </WorkspaceErrorBoundary>
         ) : (
           <Empty
             text={
